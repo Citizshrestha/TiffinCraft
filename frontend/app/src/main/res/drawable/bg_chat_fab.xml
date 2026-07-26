@@ -3,6 +3,6 @@
     android:shape="oval">
     <solid android:color="#4CAF50" />
     <size
-        android:width="60dp"
-        android:height="60dp" />
+        android:width="56dp"
+        android:height="56dp" />
 </shape>
