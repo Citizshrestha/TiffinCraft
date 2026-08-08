@@ -35,10 +35,25 @@
         android:textSize="15sp" />
 
     <com.google.android.material.button.MaterialButton
-        android:id="@+id/btnTrackOrder"
+        android:id="@+id/btnPayNow"
         android:layout_width="match_parent"
         android:layout_height="54dp"
         android:layout_marginTop="40dp"
+        android:text="Pay with eSewa"
+        android:textAllCaps="false"
+        android:textColor="@color/white"
+        android:textStyle="bold"
+        android:visibility="gone"
+        app:backgroundTint="#60BB46"
+        app:cornerRadius="27dp"
+        app:icon="@drawable/ic_check_circle"
+        app:iconTint="@color/white" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnTrackOrder"
+        android:layout_width="match_parent"
+        android:layout_height="54dp"
+        android:layout_marginTop="12dp"
         android:text="@string/track_order"
         android:textAllCaps="false"
         app:backgroundTint="@color/green_primary"
