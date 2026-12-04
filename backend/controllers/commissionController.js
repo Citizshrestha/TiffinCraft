@@ -1,6 +1,11 @@
 import db from "../config/db.js";
 import crypto from "crypto";
 import {
+    isOwnedCloudinaryAsset,
+    parseCloudinaryAssetUrl,
+    validateBufferMagicBytes
+} from "../services/uploadService.js";
+import {
     notifyCommissionDue,
     notifyCommissionDueReminder,
     notifyCommissionSettlementSubmitted,
@@ -233,8 +238,8 @@ const getCommissionByCook = async (month, year, { unbilledOnly = false } = {}) =
  * millisecond between the SUM and this UPDATE gets stamped without being
  * charged; wrap both in a transaction if that ever shows up in reconciliation.
  */
-const stampBilledOrders = async (cookId, settlementId, month, year) => {
-    const [res] = await db.promise().query(
+const stampBilledOrders = async (cookId, settlementId, month, year, executor = db.promise()) => {
+    const [res] = await executor.query(
         `UPDATE orders o
          SET o.commission_settlement_id = ?
          WHERE o.cook_id = ? AND o.status = 'delivered' AND o.commission_amount IS NOT NULL
@@ -400,16 +405,37 @@ export const getCommissionSummary = async (req, res) => {
 export const updateAdminBankDetails = async (req, res) => {
     try {
         const { bank_details } = req.body;
-        if (!bank_details) {
-            return res.status(400).json({ success: false, message: "bank_details is required." });
+        if (!bank_details || typeof bank_details !== "object" || Array.isArray(bank_details)) {
+            return res.status(400).json({ success: false, message: "bank_details object is required." });
+        }
+
+        const allowedKeys = ["esewa_qr_url", "khalti_qr_url", "bank_qr_url"];
+        const sanitized = {};
+        for (const key of allowedKeys) {
+            if (bank_details[key] === undefined) continue;
+            const val = bank_details[key];
+            if (val === null || val === "") {
+                sanitized[key] = null;
+                continue;
+            }
+            if (
+                typeof val !== "string" ||
+                !isOwnedCloudinaryAsset(val, ["admin/Platform/Bank Details"])
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid ${key}. Upload QR images through /api/upload/bank-qr first.`
+                });
+            }
+            sanitized[key] = val;
         }
 
         await db.promise().query(
             "UPDATE platform_settings SET bank_details = ? WHERE id = 1",
-            [JSON.stringify(bank_details)]
+            [JSON.stringify(sanitized)]
         );
 
-        return res.status(200).json({ success: true, message: "Platform payment QR updated.", bank_details });
+        return res.status(200).json({ success: true, message: "Platform payment QR updated.", bank_details: sanitized });
     } catch (error) {
         console.error("updateAdminBankDetails error:", error);
         return res.status(500).json({ success: false, message: "Server error." });
@@ -605,6 +631,7 @@ const toPaisa = (v) => Math.round(Number(v) * 100);
 // billed. Omitting amount_paid means "paid in full", preserving the old
 // behaviour for every existing caller.
 export const verifySettlement = async (req, res) => {
+    const conn = await db.promise().getConnection();
     try {
         const adminId = req.user.id;
         const { id } = req.params;
@@ -615,17 +642,22 @@ export const verifySettlement = async (req, res) => {
             return res.status(400).json({ success: false, message: `status must be one of: ${ALLOWED_STATUSES.join(", ")}` });
         }
 
-        const [settlements] = await db.promise().query("SELECT * FROM commission_settlements WHERE id = ?", [id]);
+        await conn.beginTransaction();
+
+        const [settlements] = await conn.query("SELECT * FROM commission_settlements WHERE id = ? FOR UPDATE", [id]);
         if (settlements.length === 0) {
+            await conn.rollback();
             return res.status(404).json({ success: false, message: "Settlement not found." });
         }
         const settlement = settlements[0];
 
         const isOffPlatform = settlement.status === "pending";
         if (!isOffPlatform && settlement.status !== "submitted") {
+            await conn.rollback();
             return res.status(400).json({ success: false, message: `Cannot ${status === "verified" ? "verify" : "reject"} a settlement that hasn't been submitted (current status: ${settlement.status}).` });
         }
         if (isOffPlatform && (!admin_notes || !admin_notes.trim())) {
+            await conn.rollback();
             return res.status(400).json({ success: false, message: "admin_notes is required to record an off-platform payment for a settlement that was never submitted through the app." });
         }
 
@@ -642,10 +674,12 @@ export const verifySettlement = async (req, res) => {
             } else {
                 const parsed = Number(amount_paid);
                 if (!Number.isFinite(parsed) || parsed <= 0) {
+                    await conn.rollback();
                     return res.status(400).json({ success: false, message: "amount_paid must be a number greater than 0." });
                 }
                 receivedPaisa = toPaisa(parsed);
                 if (receivedPaisa > outstandingPaisa) {
+                    await conn.rollback();
                     return res.status(400).json({
                         success: false,
                         message: `amount_paid (₹${(receivedPaisa / 100).toFixed(2)}) exceeds the ₹${(outstandingPaisa / 100).toFixed(2)} still outstanding on this settlement.`,
@@ -656,20 +690,17 @@ export const verifySettlement = async (req, res) => {
 
         const newPaidPaisa = alreadyPaidPaisa + receivedPaisa;
         const isPartial = status === "verified" && newPaidPaisa < duePaisa;
-        // A part-paid settlement drops back to 'pending' so it keeps showing up
-        // in the pending/overdue lists and the cook can submit again for the
-        // balance. verified_by/verified_at stay untouched — nothing was verified.
         const newStatus = isPartial ? "pending" : status;
 
         if (isPartial) {
-            await db.promise().query(
+            await conn.query(
                 `UPDATE commission_settlements
                  SET status = ?, amount_paid = ?, admin_notes = ?
                  WHERE id = ?`,
                 [newStatus, (newPaidPaisa / 100).toFixed(2), admin_notes || null, id]
             );
         } else {
-            await db.promise().query(
+            await conn.query(
                 `UPDATE commission_settlements
                  SET status = ?, amount_paid = ?, admin_notes = ?, verified_by = ?, verified_at = NOW()
                  WHERE id = ?`,
@@ -680,7 +711,7 @@ export const verifySettlement = async (req, res) => {
         const remainingPaisa = Math.max(0, duePaisa - newPaidPaisa);
         const money = (p) => `₹${(p / 100).toFixed(2)}`;
 
-        await db.promise().query(
+        await conn.query(
             `INSERT INTO admin_records (admin_id, action_type, description)
              VALUES (?, ?, ?)`,
             [adminId, isPartial ? "commission_settlement_partial_payment" : `commission_settlement_${status}`,
@@ -691,12 +722,9 @@ export const verifySettlement = async (req, res) => {
                    (isOffPlatform ? ` [off-platform payment recorded by admin: ${admin_notes}]` : "")]
         );
 
+        await conn.commit();
+
         if (status === "verified") {
-            // cook_id is NULL when the cook deleted their account (EC6: the
-            // settlement row deliberately outlives them). There's nobody left to
-            // notify, but the admin must still be able to close the record out.
-            // A partial payment is deliberately NOT notified as "verified" — the
-            // cook still owes money and must not be told they're settled up.
             if (settlement.cook_id && !isPartial) {
                 await notifyCommissionSettlementVerified(settlement.cook_id, settlement.amount_due, settlement.month, settlement.year, settlement.id);
             }
@@ -704,9 +732,6 @@ export const verifySettlement = async (req, res) => {
             await notifyCommissionSettlementRejected(settlement.cook_id, settlement.amount_due, admin_notes, settlement.id);
         }
 
-        // Live refresh for a cook sitting on the commission screen right now.
-        // Without this they stare at "Awaiting admin verification" until they
-        // think to pull-to-refresh, which is exactly when they message support.
         try {
             const io = req.app.get("io");
             if (io && settlement.cook_id) {
@@ -732,20 +757,16 @@ export const verifySettlement = async (req, res) => {
             status: newStatus,
         });
     } catch (error) {
+        await conn.rollback();
         console.error("verifySettlement error:", error);
         return res.status(500).json({ success: false, message: "Server error." });
+    } finally {
+        conn.release();
     }
 };
 
-/**
- * Live, not-yet-billed commission for one cook in one month: delivered, non-
- * refunded orders that no settlement has stamped yet. Shared by the cook's
- * current-status endpoint and settle-now so "what you still owe this month"
- * can never be computed two different ways. Same refund exclusion and NPT
- * timezone rule as getCommissionByCook.
- */
-const getUnbilledAccrual = async (cookId, month, year) => {
-    const [[row]] = await db.promise().query(
+const getUnbilledAccrual = async (cookId, month, year, executor = db.promise()) => {
+    const [[row]] = await executor.query(
         `SELECT COUNT(*) AS order_count, COALESCE(SUM(commission_amount), 0) AS amount
          FROM orders
          WHERE cook_id = ? AND status = 'delivered' AND commission_amount IS NOT NULL
@@ -845,19 +866,21 @@ export const listMySettlements = async (req, res) => {
  * is lost and none is charged twice.
  */
 export const settleAccruedNow = async (req, res) => {
+    const conn = await db.promise().getConnection();
     try {
         const cookId = req.user.id;
         const { month, year } = getNptMonthYear();
 
-        const [[existing]] = await db.promise().query(
-            `SELECT * FROM commission_settlements WHERE cook_id = ? AND month = ? AND year = ?`,
+        await conn.beginTransaction();
+
+        const [[existing]] = await conn.query(
+            `SELECT * FROM commission_settlements WHERE cook_id = ? AND month = ? AND year = ? FOR UPDATE`,
             [cookId, month, year]
         );
 
         if (existing) {
-            // pending/rejected are payable — hand the cook the bill they already
-            // have rather than erroring at them for tapping "Pay now" twice.
             if (["pending", "rejected"].includes(existing.status)) {
+                await conn.rollback();
                 return res.status(200).json({
                     success: true,
                     message: "This month's commission bill is ready to pay.",
@@ -865,34 +888,23 @@ export const settleAccruedNow = async (req, res) => {
                 });
             }
             if (existing.status === "submitted") {
+                await conn.rollback();
                 return res.status(409).json({
                     success: false,
                     message: "Your payment for this month is already awaiting admin verification."
                 });
             }
 
-            // A settled bill for this month does NOT mean the month is done: orders
-            // delivered after it was paid are still unbilled, and the
-            // (cook_id, month, year) unique key means they cannot get a bill of
-            // their own until the month-close cron runs. Cooks asked to clear that
-            // remainder now rather than carry it, so top the SAME bill up:
-            // amount_due grows by the new accrual, amount_paid keeps the already-
-            // verified receipt, and the row drops back to 'pending' as a part-paid
-            // bill — precisely the state the partial-payment flow (EC3) already
-            // handles end to end, for the cook and for the admin.
-            const topUp = await getUnbilledAccrual(cookId, month, year);
+            const topUp = await getUnbilledAccrual(cookId, month, year, conn);
             if (topUp.amount <= 0) {
+                await conn.rollback();
                 return res.status(409).json({
                     success: false,
                     message: "This month's commission is already settled. Anything you deliver from now on is billed in the next cycle."
                 });
             }
 
-            // The old proof was verified against the old amount. Leaving it
-            // attached would let it be verified a second time, crediting money
-            // that never arrived — so the cook uploads fresh proof for the
-            // balance. verified_by/verified_at stay: that verification did happen.
-            await db.promise().query(
+            await conn.query(
                 `UPDATE commission_settlements
                  SET amount_due = amount_due + ?, order_count = order_count + ?,
                      status = 'pending', payment_screenshot_url = NULL,
@@ -900,13 +912,16 @@ export const settleAccruedNow = async (req, res) => {
                  WHERE id = ?`,
                 [topUp.amount.toFixed(2), topUp.order_count, existing.id]
             );
-            await stampBilledOrders(cookId, existing.id, month, year);
-            await notifyCommissionDue(cookId, topUp.amount, month, year, existing.id);
+            await stampBilledOrders(cookId, existing.id, month, year, conn);
 
-            const [[toppedUp]] = await db.promise().query(
+            const [[toppedUp]] = await conn.query(
                 "SELECT * FROM commission_settlements WHERE id = ?",
                 [existing.id]
             );
+            await conn.commit();
+
+            await notifyCommissionDue(cookId, topUp.amount, month, year, existing.id);
+
             return res.status(200).json({
                 success: true,
                 message: `₹${topUp.amount.toFixed(2)} added to this month's bill. Pay it and upload your payment screenshot.`,
@@ -914,27 +929,24 @@ export const settleAccruedNow = async (req, res) => {
             });
         }
 
-        const accrued = await getUnbilledAccrual(cookId, month, year);
-
+        const accrued = await getUnbilledAccrual(cookId, month, year, conn);
         const amount = accrued.amount;
-        // EC7's rule, applied early: no ₹0 bill. Silence is the correct answer.
         if (amount <= 0) {
+            await conn.rollback();
             return res.status(400).json({
                 success: false,
                 message: "You have no commission to pay yet — nothing has been delivered this month."
             });
         }
 
-        const [[cook]] = await db.promise().query(
+        const [[cook]] = await conn.query(
             `SELECT u.full_name, u.phone, cp.kitchen_name
              FROM users u LEFT JOIN cook_profiles cp ON cp.user_id = u.id
              WHERE u.id = ?`,
             [cookId]
         );
 
-        // Same due_date arithmetic as generateMonthlySettlements, in SQL for the
-        // same reason: one place decides what "1st of next month + 15 days" means.
-        const [result] = await db.promise().query(
+        const [result] = await conn.query(
             `INSERT INTO commission_settlements
                  (cook_id, month, year, amount_due, order_count, due_date,
                   cook_name_snapshot, cook_phone_snapshot, kitchen_name_snapshot)
@@ -943,17 +955,15 @@ export const settleAccruedNow = async (req, res) => {
              cook?.full_name || null, cook?.phone || null, cook?.kitchen_name || null]
         );
 
-        await stampBilledOrders(cookId, result.insertId, month, year);
+        await stampBilledOrders(cookId, result.insertId, month, year, conn);
 
-        // The cook triggered this, so the in-app notification is a receipt, not
-        // an alert — but it is what makes the bill findable later from the
-        // notification list, exactly like a cron-generated one.
-        await notifyCommissionDue(cookId, amount, month, year, result.insertId);
-
-        const [[created]] = await db.promise().query(
+        const [[created]] = await conn.query(
             "SELECT * FROM commission_settlements WHERE id = ?",
             [result.insertId]
         );
+        await conn.commit();
+
+        await notifyCommissionDue(cookId, amount, month, year, result.insertId);
 
         return res.status(201).json({
             success: true,
@@ -961,22 +971,28 @@ export const settleAccruedNow = async (req, res) => {
             settlement: withCalendarDueDate(created)
         });
     } catch (error) {
+        await conn.rollback();
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "This month's bill was just created. Refresh and try again."
+            });
+        }
         console.error("settleAccruedNow error:", error);
         return res.status(500).json({ success: false, message: "Server error." });
+    } finally {
+        conn.release();
     }
 };
 
 // PUT /api/commission/settlements/:id/screenshot — cook only.
-// Cook uploads the QR-payment screenshot to /api/upload/document first (same
-// two-step pattern orderController.js's uploadPaymentScreenshot already
-// uses), then posts the resulting URL here.
 export const uploadSettlementScreenshot = async (req, res) => {
     try {
         const cookId = req.user.id;
         const { id } = req.params;
         const { payment_screenshot_url } = req.body;
 
-        if (!payment_screenshot_url) {
+        if (!payment_screenshot_url || typeof payment_screenshot_url !== "string") {
             return res.status(400).json({ success: false, message: "payment_screenshot_url is required." });
         }
 
@@ -993,21 +1009,41 @@ export const uploadSettlementScreenshot = async (req, res) => {
             return res.status(400).json({ success: false, message: `Cannot submit payment proof for a settlement that's already "${settlement.status}".` });
         }
 
-        // Dedupe on the actual image bytes. Without this a cook could re-submit
-        // one genuine payment screenshot every month and settle each period with
-        // a single real payment. The same guard already protects subscription
-        // payment proofs (subscription_payment_screenshot_hash), so this mirrors
-        // a pattern that is already in production rather than inventing one.
+        // Strict Cloudinary ownership & SSRF prevention: only accept screenshots
+        // uploaded by this cook through /api/upload/document for commission_payment.
+        const allowedPrefixes = [
+            `tiffincraft/documents/${cookId}/commission_payment/${settlement.id}`,
+            `tiffincraft/documents/${cookId}/commission_payment`
+        ];
+        if (!isOwnedCloudinaryAsset(payment_screenshot_url, allowedPrefixes)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid payment screenshot URL. Please upload your screenshot through the app."
+            });
+        }
+
         const screenshotHash = await hashRemoteImage(payment_screenshot_url);
+        if (!screenshotHash) {
+            return res.status(422).json({
+                success: false,
+                message: "Could not verify the uploaded payment screenshot. Please re-upload the image and try again."
+            });
+        }
 
         try {
-            await db.promise().query(
+            const [upd] = await db.promise().query(
                 `UPDATE commission_settlements
                  SET payment_screenshot_url = ?, payment_screenshot_hash = ?,
                      status = 'submitted', submitted_at = NOW()
-                 WHERE id = ?`,
+                 WHERE id = ? AND status IN ('pending', 'rejected')`,
                 [payment_screenshot_url, screenshotHash, id]
             );
+            if (upd.affectedRows === 0) {
+                return res.status(409).json({
+                    success: false,
+                    message: "Settlement status changed — refresh and try again."
+                });
+            }
         } catch (err) {
             if (err.code === "ER_DUP_ENTRY") {
                 return res.status(409).json({
@@ -1020,9 +1056,6 @@ export const uploadSettlementScreenshot = async (req, res) => {
 
         const [[cook]] = await db.promise().query("SELECT full_name FROM users WHERE id = ?", [cookId]);
         const [admins] = await db.promise().query("SELECT id FROM users WHERE role = 'admin' AND is_active = TRUE");
-        // EC3: on a re-submission after a part payment the cook is paying the
-        // BALANCE, not the original bill — notifying the admin of amount_due
-        // would overstate what this screenshot is proof of.
         const outstanding = Math.max(0, toPaisa(settlement.amount_due) - toPaisa(settlement.amount_paid || 0)) / 100;
         for (const admin of admins) {
             await notifyCommissionSettlementSubmitted(admin.id, id, cook?.full_name || "A cook", outstanding);
@@ -1067,16 +1100,25 @@ export const getCommissionRateHistoryEndpoint = async (req, res) => {
  * duplicate through to an admin who is going to eyeball the screenshot anyway.
  * The failure is logged loudly so it is visible if it stops being rare.
  */
-const SCREENSHOT_HASH_MAX_BYTES = 10 * 1024 * 1024; // uploads are capped at 5MB; 2x headroom
+const SCREENSHOT_HASH_MAX_BYTES = 10 * 1024 * 1024;
 const SCREENSHOT_HASH_TIMEOUT_MS = 8000;
 
 const hashRemoteImage = async (url) => {
+    // Only fetch verified HTTPS Cloudinary image URLs — never arbitrary internal/external hosts.
+    if (!parseCloudinaryAssetUrl(url, { allowedResourceTypes: ["image"] })) {
+        console.warn("⚠️  Rejected non-Cloudinary URL in hashRemoteImage");
+        return null;
+    }
+
     try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), SCREENSHOT_HASH_TIMEOUT_MS);
         let buf;
         try {
-            const resp = await fetch(url, { signal: controller.signal });
+            const resp = await fetch(url, {
+                signal: controller.signal,
+                redirect: "error"
+            });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const len = Number(resp.headers.get("content-length") || 0);
             if (len > SCREENSHOT_HASH_MAX_BYTES) throw new Error(`too large (${len} bytes)`);
@@ -1085,9 +1127,12 @@ const hashRemoteImage = async (url) => {
             clearTimeout(timer);
         }
         if (buf.length > SCREENSHOT_HASH_MAX_BYTES) throw new Error(`too large (${buf.length} bytes)`);
+        if (!validateBufferMagicBytes(buf, { allowVideo: false })) {
+            throw new Error("downloaded content is not a valid image");
+        }
         return crypto.createHash("sha256").update(buf).digest("hex");
     } catch (err) {
-        console.error(`⚠️  Could not hash commission screenshot (dedupe skipped for this submission): ${err.message}`);
+        console.error(`⚠️  Could not hash commission screenshot: ${err.message}`);
         return null;
     }
 };

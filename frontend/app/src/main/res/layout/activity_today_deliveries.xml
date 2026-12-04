@@ -51,7 +51,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Today's Deliveries"
+                android:text="Today's Meals"
                 android:textColor="@color/text_ink"
                 android:textSize="18sp"
                 android:textStyle="bold" />
@@ -89,6 +89,56 @@
                     android:layout_marginEnd="20dp"
                     android:layout_marginBottom="24dp"
                     android:orientation="vertical">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal">
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnWorkspaceLanguage"
+                            style="@style/Widget.MaterialComponents.Button.TextButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:minHeight="48dp"
+                            android:text="English / नेपाली" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnWorkspaceHelp"
+                            style="@style/Widget.MaterialComponents.Button.TextButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:minHeight="48dp"
+                            android:text="Help" />
+                    </LinearLayout>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnWorkspaceReminders"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="Reminder settings" />
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:paddingBottom="12dp"
+                        android:text="Start here: answer requests, then check the meals to prepare. Pull down to refresh."
+                        android:textColor="@color/text_ink"
+                        android:textSize="15sp" />
+
+                    <LinearLayout
+                        android:id="@+id/layoutDailyRequests"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnDailyPayments"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:text="Check payments and subscribers" />
 
                     <!-- ===== How many meals to actually make ===== -->
                     <com.google.android.material.card.MaterialCardView
@@ -190,7 +240,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginBottom="10dp"
-                        android:text="Subscribers"
+                        android:text="Meals for the date above"
                         android:textColor="@color/text_ink"
                         android:textSize="14sp"
                         android:textStyle="bold" />

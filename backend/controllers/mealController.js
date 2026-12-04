@@ -1,10 +1,14 @@
 import db from "../config/db.js";
-import { uploadToCloudinary, deleteFromCloudinary, extractPublicId } from "../services/uploadService.js";
+import {
+    uploadToCloudinary,
+    isOwnedCloudinaryAsset,
+    safeDeleteCloudinaryUrl
+} from "../services/uploadService.js";
 import { legacyCategorySlugs, rankMealDiscovery } from "../utils/mealDiscoveryRanking.js";
 
 const normalizeCategorySlugs = (value) => {
     const raw = Array.isArray(value) ? value : (typeof value === "string" ? value.split(",") : []);
-    return [...new Set(raw.map(v => String(v).trim().toLowerCase()).filter(Boolean))];
+    return [...new Set(raw.map((v) => String(v).trim().toLowerCase()).filter(Boolean))];
 };
 
 async function resolveCategoryRows(executor, value) {
@@ -15,8 +19,8 @@ async function resolveCategoryRows(executor, value) {
          WHERE is_active = TRUE AND slug IN (${slugs.map(() => "?").join(",")})`,
         slugs
     );
-    const found = new Set(rows.map(row => row.slug));
-    return { slugs, rows, invalid: slugs.filter(slug => !found.has(slug)) };
+    const found = new Set(rows.map((row) => row.slug));
+    return { slugs, rows, invalid: slugs.filter((slug) => !found.has(slug)) };
 }
 
 async function replaceMealCategories(executor, mealId, categoryRows) {
@@ -29,9 +33,6 @@ async function replaceMealCategories(executor, mealId, categoryRows) {
     }
 }
 
-// The subscription-plan-items migration is deployed separately from the API
-// on some environments. Keep meal endpoints compatible while that migration
-// is pending, but use the soft-delete flag whenever the column is available.
 async function hasSubscriptionItemActiveColumn() {
     const [rows] = await db.promise().query(
         `SELECT COUNT(*) AS column_count
@@ -45,7 +46,7 @@ async function hasSubscriptionItemActiveColumn() {
 
 async function attachMealCategories(meals) {
     if (!Array.isArray(meals) || meals.length === 0) return meals;
-    const mealIds = meals.map(meal => meal.id);
+    const mealIds = meals.map((meal) => meal.id);
     const [rows] = await db.promise().query(
         `SELECT mcm.meal_id, mc.slug
          FROM meal_category_map mcm
@@ -55,11 +56,11 @@ async function attachMealCategories(meals) {
          ORDER BY mc.sort_order ASC, mc.id ASC`,
         mealIds
     );
-    const byMeal = new Map(mealIds.map(id => [id, []]));
+    const byMeal = new Map(mealIds.map((id) => [id, []]));
     for (const row of rows) {
         if (byMeal.has(row.meal_id)) byMeal.get(row.meal_id).push(row.slug);
     }
-    return meals.map(meal => ({ ...meal, category_slugs: byMeal.get(meal.id) || [] }));
+    return meals.map((meal) => ({ ...meal, category_slugs: byMeal.get(meal.id) || [] }));
 }
 
 export const addMeal = async (req, res) => {
@@ -81,21 +82,25 @@ export const addMeal = async (req, res) => {
             categories
         } = req.body;
 
-        console.log("=== addMeal called ===");
-        console.log("Cook ID:", cookId);
-        console.log("Request body:", JSON.stringify(req.body, null, 2));
-
-        if (!name || !price) {
+        if (!name || price === undefined || price === null || price === "") {
             return res.status(400).json({
                 success: false,
                 message: "Meal name and price are required."
             });
         }
 
-        if (price <= 0) {
+        const parsedPrice = Number(price);
+        if (!Number.isFinite(parsedPrice) || parsedPrice <= 0 || parsedPrice > 100000) {
             return res.status(400).json({
                 success: false,
-                message: "Price must be greater than zero."
+                message: "Price must be a valid number greater than zero."
+            });
+        }
+
+        if (image_url && !isOwnedCloudinaryAsset(image_url, [`tiffincraft/meals/${cookId}`])) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid image_url. Upload meal images through /api/upload/meal-image first."
             });
         }
 
@@ -115,55 +120,51 @@ export const addMeal = async (req, res) => {
         try {
             await connection.beginTransaction();
 
-        const [result] = await connection.query(
-            `INSERT INTO meals (
-                cook_id, name, description, price, category, cuisine_type,
-                is_available, preparation_time, spice_level, is_vegetarian,
-                is_vegan, allergens, image_url
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-                cookId,
-                name,
-                description || null,
-                price,
-                legacyCategory,
-                cuisine_type || null,
-                is_available !== undefined ? is_available : true,
-                preparation_time || null,
-                spice_level !== undefined ? spice_level : null,
-                is_vegetarian !== undefined ? is_vegetarian : null,
-                is_vegan !== undefined ? is_vegan : null,
-                allergens || null,
-                image_url || null
-            ]
-        );
+            const [result] = await connection.query(
+                `INSERT INTO meals (
+                    cook_id, name, description, price, category, cuisine_type,
+                    is_available, preparation_time, spice_level, is_vegetarian,
+                    is_vegan, allergens, image_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                    cookId,
+                    String(name).trim(),
+                    description || null,
+                    parsedPrice,
+                    legacyCategory,
+                    cuisine_type || null,
+                    is_available !== undefined ? is_available : true,
+                    preparation_time || null,
+                    spice_level !== undefined ? spice_level : null,
+                    is_vegetarian !== undefined ? is_vegetarian : null,
+                    is_vegan !== undefined ? is_vegan : null,
+                    allergens || null,
+                    image_url || null
+                ]
+            );
 
-        if (categories !== undefined) {
-            await replaceMealCategories(connection, result.insertId, categorySelection.rows);
-        }
+            if (categories !== undefined) {
+                await replaceMealCategories(connection, result.insertId, categorySelection.rows);
+            }
 
-        await connection.commit();
+            await connection.commit();
 
-        console.log("Meal inserted with ID:", result.insertId);
-
-        return res.status(201).json({
-            success: true,
-            message: "Meal added successfully!",
-            mealId: result.insertId
-        });
+            return res.status(201).json({
+                success: true,
+                message: "Meal added successfully!",
+                mealId: result.insertId
+            });
         } catch (error) {
             await connection.rollback();
             throw error;
         } finally {
             connection.release();
         }
-
     } catch (error) {
         console.error("addMeal error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -171,16 +172,9 @@ export const addMeal = async (req, res) => {
 export const getMyMeals = async (req, res) => {
     try {
         const cookId = req.user.id;
-
-        console.log("=== getMyMeals called ===");
-        console.log("Cook ID:", cookId);
-        console.log("User info:", req.user);
-
         const hasItemActiveColumn = await hasSubscriptionItemActiveColumn();
         const itemActivePredicate = hasItemActiveColumn ? "AND spi.is_active = TRUE" : "";
 
-        // is_in_subscription is derived from: meals.in_subscription flag
-        // (set by "Add to Subscription") OR active plan membership
         const [meals] = await db.promise().query(
             `SELECT m.id, m.cook_id, m.name, m.description, m.price, m.category,
                     m.cuisine_type, m.is_available, m.preparation_time, m.spice_level,
@@ -203,27 +197,23 @@ export const getMyMeals = async (req, res) => {
             [cookId, cookId]
         );
 
-        console.log("Meals found:", meals.length);
-        console.log("Meals data:", JSON.stringify(meals, null, 2));
-
-        // Convert DECIMAL price to real number and boolean is_in_subscription
-        const formattedMeals = await attachMealCategories(meals.map(meal => ({
-            ...meal,
-            price: parseFloat(meal.price),
-            is_in_subscription: !!meal.is_in_subscription
-        })));
+        const formattedMeals = await attachMealCategories(
+            meals.map((meal) => ({
+                ...meal,
+                price: parseFloat(meal.price),
+                is_in_subscription: !!meal.is_in_subscription
+            }))
+        );
 
         return res.status(200).json({
             success: true,
             meals: formattedMeals
         });
-
     } catch (error) {
         console.error("getMyMeals error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -240,28 +230,28 @@ export const getMealsByCook = async (req, res) => {
                     u.full_name as cook_name
              FROM meals m
              JOIN users u ON m.cook_id = u.id
-             WHERE m.cook_id = ? AND m.is_available = TRUE
+             JOIN cook_profiles cp ON cp.user_id = u.id
+             WHERE m.cook_id = ? AND m.is_available = TRUE AND u.is_active = TRUE AND cp.is_approved = TRUE
              ORDER BY m.created_at DESC`,
             [cookId]
         );
 
-        // Convert DECIMAL price to real number
-        const formattedMeals = await attachMealCategories(meals.map(meal => ({
-            ...meal,
-            price: parseFloat(meal.price)
-        })));
+        const formattedMeals = await attachMealCategories(
+            meals.map((meal) => ({
+                ...meal,
+                price: parseFloat(meal.price)
+            }))
+        );
 
         return res.status(200).json({
             success: true,
             meals: formattedMeals
         });
-
     } catch (error) {
         console.error("getMealsByCook error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -278,7 +268,6 @@ export const uploadMealImage = async (req, res) => {
             });
         }
 
-        // Check if meal exists and belongs to this cook
         const [meals] = await db.promise().query(
             "SELECT id, image_url FROM meals WHERE id = ? AND cook_id = ?",
             [mealId, cookId]
@@ -291,29 +280,22 @@ export const uploadMealImage = async (req, res) => {
             });
         }
 
-        // Delete old Cloudinary image if it exists
-        if (meals[0].image_url) {
-            const oldPublicId = extractPublicId(meals[0].image_url);
-            if (oldPublicId) {
-                await deleteFromCloudinary(oldPublicId).catch(() => {});
-            }
-        }
-
-        // Build folder: tiffincraft/meals/<cookId>/
         const folder = `tiffincraft/meals/${cookId}`;
 
-        // Upload to Cloudinary
+        if (meals[0].image_url) {
+            await safeDeleteCloudinaryUrl(meals[0].image_url, [folder]).catch(() => {});
+        }
+
         const result = await uploadToCloudinary(req.file.buffer, folder, {
             transformation: [
-                { width: 800, height: 600, crop: 'fill', gravity: 'auto' },
-                { quality: 'auto:good' },
-                { fetch_format: 'auto' },
-            ],
+                { width: 800, height: 600, crop: "fill", gravity: "auto" },
+                { quality: "auto:good" },
+                { fetch_format: "auto" }
+            ]
         });
 
         const imageUrl = result.secure_url;
 
-        // Update meal image_url
         await db.promise().query(
             "UPDATE meals SET image_url = ? WHERE id = ?",
             [imageUrl, mealId]
@@ -324,29 +306,33 @@ export const uploadMealImage = async (req, res) => {
             message: "Meal image uploaded successfully.",
             image_url: imageUrl
         });
-
     } catch (error) {
         console.error("uploadMealImage error:", error);
+        if (error.message === "Invalid file content signature.") {
+            return res.status(400).json({ success: false, message: "Invalid image file." });
+        }
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-// Customer home discovery: real demand drives Popular, while order-category
-// history and favorite cooks drive Recommended. Scores are computed server-side
-// so every client sees the same ordering and cannot manufacture popularity.
 export const getMealDiscovery = async (req, res) => {
     try {
         const customerId = req.user.id;
         const hasCurrentLocation = req.query.lat !== undefined || req.query.lng !== undefined;
         const currentLatitude = parseFloat(req.query.lat);
         const currentLongitude = parseFloat(req.query.lng);
-        if (hasCurrentLocation && (Number.isNaN(currentLatitude) || Number.isNaN(currentLongitude)
-                || currentLatitude < -90 || currentLatitude > 90
-                || currentLongitude < -180 || currentLongitude > 180)) {
+        if (
+            hasCurrentLocation &&
+            (Number.isNaN(currentLatitude) ||
+                Number.isNaN(currentLongitude) ||
+                currentLatitude < -90 ||
+                currentLatitude > 90 ||
+                currentLongitude < -180 ||
+                currentLongitude > 180)
+        ) {
             return res.status(400).json({ success: false, message: "lat and lng must be valid coordinates." });
         }
         const [customerResult, mealResult, preferenceResult, affinityResult, favoriteResult] = await Promise.all([
@@ -422,15 +408,17 @@ export const getMealDiscovery = async (req, res) => {
         ]);
 
         const customer = customerResult[0][0] || {};
-        const meals = await attachMealCategories(mealResult[0].map(meal => ({
-            ...meal,
-            price: parseFloat(meal.price),
-            cook_rating: parseFloat(meal.cook_rating) || 0,
-            cook_review_count: Number(meal.cook_review_count) || 0,
-            completed_order_units: Number(meal.completed_order_units) || 0,
-            recent_order_units: Number(meal.recent_order_units) || 0,
-            cook_favorite_count: Number(meal.cook_favorite_count) || 0
-        })));
+        const meals = await attachMealCategories(
+            mealResult[0].map((meal) => ({
+                ...meal,
+                price: parseFloat(meal.price),
+                cook_rating: parseFloat(meal.cook_rating) || 0,
+                cook_review_count: Number(meal.cook_review_count) || 0,
+                completed_order_units: Number(meal.completed_order_units) || 0,
+                recent_order_units: Number(meal.recent_order_units) || 0,
+                cook_favorite_count: Number(meal.cook_favorite_count) || 0
+            }))
+        );
 
         const categoryPreferences = {};
         for (const row of preferenceResult[0]) {
@@ -442,9 +430,9 @@ export const getMealDiscovery = async (req, res) => {
             }
         }
         const cookAffinity = Object.fromEntries(
-            affinityResult[0].map(row => [row.cook_id, Number(row.orders_count) || 0])
+            affinityResult[0].map((row) => [row.cook_id, Number(row.orders_count) || 0])
         );
-        const favoriteCookIds = favoriteResult[0].map(row => Number(row.cook_id));
+        const favoriteCookIds = favoriteResult[0].map((row) => Number(row.cook_id));
         const ranked = rankMealDiscovery(meals, {
             latitude: hasCurrentLocation ? currentLatitude : customer.latitude,
             longitude: hasCurrentLocation ? currentLongitude : customer.longitude,
@@ -478,8 +466,15 @@ export const getAllMeals = async (req, res) => {
         const longitude = parseFloat(lng);
         let radiusKm = radius_km !== undefined ? parseFloat(radius_km) : 10;
 
-        if (hasLocation && (Number.isNaN(latitude) || Number.isNaN(longitude)
-                || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180)) {
+        if (
+            hasLocation &&
+            (Number.isNaN(latitude) ||
+                Number.isNaN(longitude) ||
+                latitude < -90 ||
+                latitude > 90 ||
+                longitude < -180 ||
+                longitude > 180)
+        ) {
             return res.status(400).json({ success: false, message: "lat and lng must be valid coordinates." });
         }
         if (nearbyOnly && (Number.isNaN(radiusKm) || radiusKm <= 0)) {
@@ -505,7 +500,7 @@ export const getAllMeals = async (req, res) => {
                      FROM meals m
                      JOIN users u ON m.cook_id = u.id
                      JOIN cook_profiles cp ON u.id = cp.user_id
-                     WHERE m.is_available = TRUE AND u.is_active = TRUE`;
+                     WHERE m.is_available = TRUE AND u.is_active = TRUE AND cp.is_approved = TRUE`;
 
         if (hasLocation) {
             query += " AND u.latitude IS NOT NULL AND u.longitude IS NOT NULL";
@@ -534,11 +529,11 @@ export const getAllMeals = async (req, res) => {
             params.push(cuisine_type);
         }
 
-        if (is_vegetarian === 'true') {
+        if (is_vegetarian === "true") {
             query += ` AND m.is_vegetarian = TRUE`;
         }
 
-        if (is_vegan === 'true') {
+        if (is_vegan === "true") {
             query += ` AND m.is_vegan = TRUE`;
         }
 
@@ -559,11 +554,11 @@ export const getAllMeals = async (req, res) => {
 
         if (hasLocation) {
             query += ` ORDER BY distance_km ASC, cp.rating DESC, m.created_at DESC`;
-        } else if (sort === 'price_asc') {
+        } else if (sort === "price_asc") {
             query += ` ORDER BY m.price ASC`;
-        } else if (sort === 'price_desc') {
+        } else if (sort === "price_desc") {
             query += ` ORDER BY m.price DESC`;
-        } else if (sort === 'rating') {
+        } else if (sort === "rating") {
             query += ` ORDER BY cp.rating DESC`;
         } else {
             query += ` ORDER BY cp.rating DESC, m.created_at DESC`;
@@ -571,31 +566,28 @@ export const getAllMeals = async (req, res) => {
 
         const [meals] = await db.promise().query(query, params);
 
-        // Convert DECIMAL price and cook_rating to real numbers
-        const formattedMeals = await attachMealCategories(meals.map(meal => ({
-            ...meal,
-            price: parseFloat(meal.price),
-            cook_rating: meal.cook_rating ? parseFloat(meal.cook_rating) : null,
-            distance_km: meal.distance_km == null ? null : Math.round(parseFloat(meal.distance_km) * 100) / 100
-        })));
+        const formattedMeals = await attachMealCategories(
+            meals.map((meal) => ({
+                ...meal,
+                price: parseFloat(meal.price),
+                cook_rating: meal.cook_rating ? parseFloat(meal.cook_rating) : null,
+                distance_km: meal.distance_km == null ? null : Math.round(parseFloat(meal.distance_km) * 100) / 100
+            }))
+        );
 
         return res.status(200).json({
             success: true,
             meals: formattedMeals
         });
-
     } catch (error) {
         console.error("getAllMeals error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-// GET /api/meals/:mealId
-// Public - get single meal details
 export const getMealById = async (req, res) => {
     try {
         const { mealId } = req.params;
@@ -610,7 +602,7 @@ export const getMealById = async (req, res) => {
              FROM meals m
              JOIN users u ON m.cook_id = u.id
              JOIN cook_profiles cp ON u.id = cp.user_id
-             WHERE m.id = ?`,
+             WHERE m.id = ? AND u.is_active = TRUE AND cp.is_approved = TRUE`,
             [mealId]
         );
 
@@ -621,30 +613,27 @@ export const getMealById = async (req, res) => {
             });
         }
 
-        // Convert DECIMAL price and cook_rating to real numbers
-        const [formattedMeal] = await attachMealCategories([{
-            ...meals[0],
-            price: parseFloat(meals[0].price),
-            cook_rating: meals[0].cook_rating ? parseFloat(meals[0].cook_rating) : null
-        }]);
+        const [formattedMeal] = await attachMealCategories([
+            {
+                ...meals[0],
+                price: parseFloat(meals[0].price),
+                cook_rating: meals[0].cook_rating ? parseFloat(meals[0].cook_rating) : null
+            }
+        ]);
 
         return res.status(200).json({
             success: true,
             meal: formattedMeal
         });
-
     } catch (error) {
         console.error("getMealById error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-// PUT /api/meals/:mealId
-// Cook updates their meal
 export const updateMeal = async (req, res) => {
     try {
         const cookId = req.user.id;
@@ -666,9 +655,8 @@ export const updateMeal = async (req, res) => {
             categories
         } = req.body;
 
-        // Check if meal exists and belongs to this cook
         const [ownerCheck] = await db.promise().query(
-            "SELECT id FROM meals WHERE id = ? AND cook_id = ?",
+            "SELECT id, image_url FROM meals WHERE id = ? AND cook_id = ?",
             [mealId, cookId]
         );
 
@@ -679,6 +667,12 @@ export const updateMeal = async (req, res) => {
             });
         }
 
+        if (image_url && !isOwnedCloudinaryAsset(image_url, [`tiffincraft/meals/${cookId}`])) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid image_url. Upload meal images through /api/upload/meal-image first."
+            });
+        }
 
         const categorySelection = await resolveCategoryRows(db.promise(), categories);
         if (categories !== undefined && categorySelection.slugs.length === 0) {
@@ -691,33 +685,32 @@ export const updateMeal = async (req, res) => {
             });
         }
 
-        // Build dynamic update query
         const updates = [];
         const values = [];
 
         if (name !== undefined) {
             updates.push("name = ?");
-            values.push(name);
+            values.push(String(name).trim());
         }
         if (description !== undefined) {
             updates.push("description = ?");
             values.push(description);
         }
         if (price !== undefined) {
-            if (price <= 0) {
+            const parsedPrice = Number(price);
+            if (!Number.isFinite(parsedPrice) || parsedPrice <= 0 || parsedPrice > 100000) {
                 return res.status(400).json({
                     success: false,
-                    message: "Price must be greater than zero."
+                    message: "Price must be a valid number greater than zero."
                 });
             }
             updates.push("price = ?");
-            values.push(price);
+            values.push(parsedPrice);
         }
         if (category !== undefined) {
             updates.push("category = ?");
             values.push(category);
         } else if (categories !== undefined && categorySelection.rows[0]) {
-            // Keep the legacy single-value column meaningful for older clients.
             updates.push("category = ?");
             values.push(categorySelection.rows[0].name);
         }
@@ -782,31 +775,30 @@ export const updateMeal = async (req, res) => {
             connection.release();
         }
 
+        if (image_url !== undefined && ownerCheck[0].image_url && ownerCheck[0].image_url !== image_url) {
+            await safeDeleteCloudinaryUrl(ownerCheck[0].image_url, [`tiffincraft/meals/${cookId}`]).catch(() => {});
+        }
+
         return res.status(200).json({
             success: true,
             message: "Meal updated successfully."
         });
-
     } catch (error) {
         console.error("updateMeal error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-// DELETE /api/meals/:mealId
-// Cook deletes their meal
 export const deleteMeal = async (req, res) => {
     try {
         const cookId = req.user.id;
         const { mealId } = req.params;
 
-        // Check if meal exists and belongs to this cook
         const [ownerCheck] = await db.promise().query(
-            "SELECT id FROM meals WHERE id = ? AND cook_id = ?",
+            "SELECT id, image_url FROM meals WHERE id = ? AND cook_id = ?",
             [mealId, cookId]
         );
 
@@ -822,32 +814,28 @@ export const deleteMeal = async (req, res) => {
             [mealId]
         );
 
+        if (ownerCheck[0].image_url) {
+            await safeDeleteCloudinaryUrl(ownerCheck[0].image_url, [`tiffincraft/meals/${cookId}`]).catch(() => {});
+        }
+
         return res.status(200).json({
             success: true,
             message: "Meal deleted successfully."
         });
-
     } catch (error) {
         console.error("deleteMeal error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
-
 
 export const addMealToSubscription = async (req, res) => {
     try {
         const cookId = req.user.id;
         const { mealId } = req.params;
 
-        console.log("=== addMealToSubscription called ===");
-        console.log("Cook ID:", cookId);
-        console.log("Meal ID:", mealId);
-
-        // Verify the meal belongs to this cook
         const [meals] = await db.promise().query(
             `SELECT id FROM meals WHERE id = ? AND cook_id = ?`,
             [mealId, cookId]
@@ -860,16 +848,11 @@ export const addMealToSubscription = async (req, res) => {
             });
         }
 
-        // Update the meal to mark it as available for subscriptions
         await db.promise().query(
             `UPDATE meals SET in_subscription = true WHERE id = ?`,
             [mealId]
         );
 
-        // Re-enable the preserved item rows created when this meal was
-        // temporarily removed from subscription availability. This restores
-        // each plan's original quantity instead of merely changing the meal
-        // flag and leaving the plan short one item.
         let restored = { affectedRows: 0 };
         if (await hasSubscriptionItemActiveColumn()) {
             [restored] = await db.promise().query(
@@ -892,8 +875,7 @@ export const addMealToSubscription = async (req, res) => {
         console.error("Error adding meal to subscription:", error);
         res.status(500).json({
             success: false,
-            message: "Server error while adding meal to subscription",
-            error: error.message
+            message: "Server error while adding meal to subscription"
         });
     }
 };

@@ -53,6 +53,10 @@ import retrofit2.Response;
  *     skipped/closed counts are the small print.
  */
 public class TodayDeliveriesActivity extends AppCompatActivity {
+    @Override protected void attachBaseContext(android.content.Context context) {
+        super.attachBaseContext(CookWorkspaceGuide.localized(context));
+    }
+    private String t(String english) { return CookWorkspaceText.text(this, english); }
 
     /** Optional 'YYYY-MM-DD' — omitted means the server's today in Nepal Time. */
     public static final String EXTRA_DATE = "date";
@@ -61,6 +65,7 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
     private SessionManager sessionManager;
 
     private LinearLayout layoutDeliveries;
+    private DailyRequestInbox requestInbox;
     private View progressLoading;
     private TextView tvHeaderDate, tvCookingCount, tvSummaryBreakdown, tvViewedDateClosed,
             tvNextChangeableTitle, tvCutoffCountdown, tvEmptyDeliveries;
@@ -74,6 +79,11 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
     private String cutoffLabel;
     /** Guards a double-tap from firing two bulk closures. */
     private boolean actionInFlight = false;
+    private boolean visible;
+    private int loadGeneration;
+    private final io.socket.emitter.Emitter.Listener workspaceChanged = args -> runOnUiThread(() -> {
+        if (visible && !isFinishing()) loadDeliveries();
+    });
 
     // The countdown ticks off the device's monotonic clock against the server's
     // ms_until_cutoff captured at load time, rather than re-deriving the deadline
@@ -86,6 +96,7 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         @Override
         public void run() {
             renderCountdown();
+            if (requestInbox != null) requestInbox.updateDeadlines();
             countdownHandler.postDelayed(this, 30_000L);
         }
     };
@@ -94,9 +105,14 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_today_deliveries);
+        CookWorkspaceText.translateLayout(findViewById(android.R.id.content));
+        findViewById(R.id.btnWorkspaceLanguage).setOnClickListener(v -> CookWorkspaceGuide.chooseLanguage(this));
+        findViewById(R.id.btnWorkspaceHelp).setOnClickListener(v -> CookWorkspaceGuide.show(this, 0));
 
         sessionManager = new SessionManager(this);
         apiService = RetrofitClient.getInstance(this).getApiService();
+        findViewById(R.id.btnWorkspaceReminders).setOnClickListener(v -> CookWorkspaceGuide.reminderSettings(this, apiService));
+        if (savedInstanceState == null) CookWorkspaceGuide.firstVisit(this);
         requestedDate = getIntent().getStringExtra(EXTRA_DATE);
 
         layoutDeliveries = findViewById(R.id.layoutDeliveries);
@@ -113,23 +129,35 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
 
         findViewById(R.id.btnBack).setOnClickListener(v -> finish());
         swipeRefresh.setOnRefreshListener(this::loadDeliveries);
-
-        loadDeliveries();
+        requestInbox = new DailyRequestInbox(this, findViewById(R.id.layoutDailyRequests),
+                apiService, sessionManager, this::loadDeliveries);
+        findViewById(R.id.btnDailyPayments).setOnClickListener(v -> startActivity(
+                new Intent(this, CookSubscribersActivity.class)
+                        .putExtra(CookSubscribersActivity.EXTRA_INITIAL_FILTER, "payment_proofs")));
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        visible = true;
+        com.tiffincraft.app.utils.SocketManager.getInstance(this).onChatNotification(workspaceChanged);
+        com.tiffincraft.app.utils.SocketManager.getInstance(this).onNewNotification(workspaceChanged);
+        loadDeliveries();
         countdownHandler.postDelayed(countdownTick, 30_000L);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        visible = false;
+        com.tiffincraft.app.utils.SocketManager.getInstance(this).off("chatNotification", workspaceChanged);
+        com.tiffincraft.app.utils.SocketManager.getInstance(this).off("newNotification", workspaceChanged);
         countdownHandler.removeCallbacks(countdownTick);
     }
 
     private void loadDeliveries() {
+        final int generation = ++loadGeneration;
+        requestInbox.load();
         progressLoading.setVisibility(deliveries.isEmpty() ? View.VISIBLE : View.GONE);
         String token = "Bearer " + sessionManager.getToken();
 
@@ -137,14 +165,16 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
             @Override
             public void onResponse(@NonNull Call<TodayDeliveriesResponse> call,
                                    @NonNull Response<TodayDeliveriesResponse> response) {
+                if (generation != loadGeneration || isFinishing() || isDestroyed()) return;
                 progressLoading.setVisibility(View.GONE);
                 swipeRefresh.setRefreshing(false);
 
                 if (!response.isSuccessful() || response.body() == null || !response.body().isSuccess()) {
+                    showDeliveryLoadError();
                     Toast.makeText(TodayDeliveriesActivity.this,
                             response.code() == 403
-                                    ? "Only a cook account can open this screen."
-                                    : "Couldn't load today's deliveries.",
+                                    ? t("Only a cook account can open this screen.")
+                                    : t("Couldn't load today's deliveries."),
                             Toast.LENGTH_SHORT).show();
                     return;
                 }
@@ -154,7 +184,7 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
                 nextChangeable = body.getNextChangeable();
                 cutoffLabel = body.getCutoff() != null && body.getCutoff().getLabel() != null
                         ? body.getCutoff().getLabel()
-                        : "the daily cutoff";
+                        : t("the daily cutoff");
 
                 deliveries.clear();
                 if (body.getDeliveries() != null) deliveries.addAll(body.getDeliveries());
@@ -167,16 +197,26 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
 
             @Override
             public void onFailure(@NonNull Call<TodayDeliveriesResponse> call, @NonNull Throwable t) {
+                if (generation != loadGeneration || isFinishing() || isDestroyed()) return;
                 progressLoading.setVisibility(View.GONE);
                 swipeRefresh.setRefreshing(false);
-                Toast.makeText(TodayDeliveriesActivity.this, "Network error", Toast.LENGTH_SHORT).show();
+                showDeliveryLoadError();
+                Toast.makeText(TodayDeliveriesActivity.this, t("Network error"), Toast.LENGTH_SHORT).show();
             }
         });
     }
 
+    private void showDeliveryLoadError() {
+        layoutDeliveries.removeAllViews();
+        tvCookingCount.setText("Meals could not be refreshed");
+        tvSummaryBreakdown.setText("Do not rely on the previous list. Pull down to retry.");
+        tvEmptyDeliveries.setVisibility(View.GONE);
+        btnToggleAvailability.setEnabled(false);
+    }
+
     private void renderHeader(TodayDeliveriesResponse body) {
         String pretty = DeliveryDateUtils.formatDayHeading(viewedDate);
-        tvHeaderDate.setText(body.isToday() ? pretty + " · today" : pretty);
+        tvHeaderDate.setText(body.isToday() ? pretty + t(" · today") : pretty);
     }
 
     private void renderSummary(TodayDeliveriesResponse body) {
@@ -189,25 +229,24 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         }
 
         int cooking = summary.getCooking();
-        tvCookingCount.setText(cooking + (cooking == 1 ? " meal to make" : " meals to make"));
+        tvCookingCount.setText(cooking + (cooking == 1 ? t(" delivery to prepare") : t(" deliveries to prepare")));
 
         // Only mention the exceptions that actually exist — a line reading
         // "0 skipped · 0 closed" is noise on a normal day.
         StringBuilder detail = new StringBuilder();
-        detail.append(summary.getTotal()).append(summary.getTotal() == 1 ? " subscriber" : " subscribers");
-        if (summary.getDelivered() > 0) detail.append(" · ").append(summary.getDelivered()).append(" delivered");
-        if (summary.getCustomerSkipped() > 0) detail.append(" · ").append(summary.getCustomerSkipped()).append(" skipped by customer");
-        if (summary.getCookUnavailable() > 0) detail.append(" · ").append(summary.getCookUnavailable()).append(" kitchen closed");
-        if (summary.getMissed() > 0) detail.append(" · ").append(summary.getMissed()).append(" missed");
-        if (summary.getCustomMealsConfirmed() > 0) detail.append(" · ").append(summary.getCustomMealsConfirmed()).append(" swapped");
-        if (summary.getCustomMealsPending() > 0) detail.append(" · ").append(summary.getCustomMealsPending()).append(" swap to answer");
+        detail.append(summary.getTotal()).append(summary.getTotal() == 1 ? t(" subscriber") : t(" subscribers"));
+        if (summary.getDelivered() > 0) detail.append(" · ").append(summary.getDelivered()).append(t(" delivered"));
+        if (summary.getCustomerSkipped() > 0) detail.append(" · ").append(summary.getCustomerSkipped()).append(t(" skipped by customer"));
+        if (summary.getCookUnavailable() > 0) detail.append(" · ").append(summary.getCookUnavailable()).append(t(" kitchen closed"));
+        if (summary.getMissed() > 0) detail.append(" · ").append(summary.getMissed()).append(t(" missed"));
+        if (summary.getCustomMealsConfirmed() > 0) detail.append(" · ").append(summary.getCustomMealsConfirmed()).append(t(" swapped"));
+        if (summary.getCustomMealsPending() > 0) detail.append(" · ").append(summary.getCustomMealsPending()).append(t(" swap to answer"));
         tvSummaryBreakdown.setText(detail.toString());
 
         if (body.isViewedDateUnavailable()) {
             // No extension: the window was fixed at verification and a closed
             // date is simply a day with no meal and no charge.
-            tvViewedDateClosed.setText("You marked this date closed. Nothing is being delivered — "
-                    + "no one is charged, and no subscription's end date moves.");
+            tvViewedDateClosed.setText("You marked this date closed. Check each customer's schedule for their replacement delivery.");
             tvViewedDateClosed.setVisibility(View.VISIBLE);
         } else {
             tvViewedDateClosed.setVisibility(View.GONE);
@@ -235,8 +274,8 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         boolean closed = nextChangeable.isMarkedUnavailable();
 
         tvNextChangeableTitle.setText(closed
-                ? "Kitchen closed for " + pretty
-                : "Cooking as normal on " + pretty);
+                ? t("Kitchen closed for ") + pretty
+                : t("Cooking as normal on ") + pretty);
 
         cutoffMsAtLoad = nextChangeable.getMsUntilCutoff();
         elapsedAtLoad = SystemClock.elapsedRealtime();
@@ -256,7 +295,7 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
             btnToggleAvailability.setText("Reopen " + pretty);
             btnToggleAvailability.setOnClickListener(v -> confirmReopen(nextChangeable.getDate(), pretty));
         } else {
-            btnToggleAvailability.setText("Mark " + pretty + " unavailable");
+            btnToggleAvailability.setText("Mark " + pretty + t(" unavailable"));
             btnToggleAvailability.setOnClickListener(v -> confirmClose(nextChangeable.getDate(), pretty));
         }
     }
@@ -268,14 +307,14 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         }
         long remaining = cutoffMsAtLoad - (SystemClock.elapsedRealtime() - elapsedAtLoad);
         if (remaining <= 0) {
-            tvCutoffCountdown.setText("The " + cutoffLabel + " cutoff has passed — pull down to refresh.");
+            tvCutoffCountdown.setText("The " + cutoffLabel + t(" cutoff has passed — pull down to refresh."));
             return;
         }
         String date = DeliveryDateUtils.formatShortDate(nextChangeable.getDate());
-        tvCutoffCountdown.setText("You can change " + date + " until " + cutoffLabel
-                + " tonight — " + DeliveryDateUtils.formatDuration(remaining) + " left."
+        tvCutoffCountdown.setText("You can change " + date + t(" until ") + cutoffLabel
+                + t(" tonight — ") + DeliveryDateUtils.formatDuration(remaining) + t(" left.")
                 + (nextChangeable.getReason() != null && !nextChangeable.getReason().trim().isEmpty()
-                        ? "\nYour note: " + nextChangeable.getReason()
+                        ? t("\nYour note: ") + nextChangeable.getReason()
                         : ""));
     }
 
@@ -284,7 +323,21 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         tvEmptyDeliveries.setVisibility(deliveries.isEmpty() ? View.VISIBLE : View.GONE);
 
         LayoutInflater inflater = LayoutInflater.from(this);
-        for (TodayDeliveriesResponse.Delivery delivery : deliveries) {
+        List<TodayDeliveriesResponse.Delivery> ordered = new ArrayList<>(deliveries);
+        java.util.Collections.sort(ordered, java.util.Comparator.comparingInt(this::deliveryGroup));
+        int lastGroup = -1;
+        for (TodayDeliveriesResponse.Delivery delivery : ordered) {
+            int group = deliveryGroup(delivery);
+            if (group != lastGroup) {
+                TextView heading = new TextView(this);
+                heading.setText(group == 0 ? t("Prepare these meals") : group == 1
+                        ? t("Completed") : group == 2 ? t("Sent — waiting for customer confirmation") : t("Do not prepare — skipped or unavailable"));
+                heading.setTextSize(17);
+                heading.setTextColor(getColor(R.color.text_ink));
+                heading.setPadding(0, 20, 0, 12);
+                layoutDeliveries.addView(heading);
+                lastGroup = group;
+            }
             View row = inflater.inflate(R.layout.item_today_delivery, layoutDeliveries, false);
 
             TextView tvCustomer = row.findViewById(R.id.tvDeliveryCustomer);
@@ -293,20 +346,21 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
             TextView tvAddress = row.findViewById(R.id.tvDeliveryAddress);
             TextView tvReason = row.findViewById(R.id.tvDeliveryReason);
             MaterialButton btnCall = row.findViewById(R.id.btnDeliveryCall);
+            btnCall.setText(t("Call"));
             MaterialButton btnSchedule = row.findViewById(R.id.btnDeliverySchedule);
             View accent = row.findViewById(R.id.viewDeliveryAccent);
 
-            tvCustomer.setText(delivery.getCustomerName() != null ? delivery.getCustomerName() : "Customer");
+            tvCustomer.setText(delivery.getCustomerName() != null ? delivery.getCustomerName() : t("Customer"));
             applyStatusChip(delivery, tvChip, accent);
 
-            String plan = delivery.getPlanName() != null ? delivery.getPlanName() : "Subscription";
+            String plan = delivery.getPlanName() != null ? delivery.getPlanName() : t("Subscription");
             tvPlan.setText(delivery.getMealsRemaining() != null
-                    ? plan + " · " + delivery.getMealsRemaining() + " meals left"
+                    ? plan + " · " + delivery.getMealsRemaining() + t(" meals left")
                     : plan);
 
             tvAddress.setText(delivery.getDeliveryAddress() != null && !delivery.getDeliveryAddress().trim().isEmpty()
                     ? delivery.getDeliveryAddress()
-                    : "No delivery address on file — call to confirm.");
+                    : t("No delivery address on file — call to confirm."));
 
             // The swap belongs on the customer's own row: it changes what to cook
             // for them, so putting it on a separate screen means cooking the wrong
@@ -315,16 +369,19 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
             com.tiffincraft.app.models.CustomMeal swap = delivery.getCustomMeal();
             if (swap != null && (swap.isPending() || swap.isConfirmed())) {
                 tvReason.setText(swap.isConfirmed()
-                        ? "Cook instead: " + swap.describe()
-                        : "Asked for instead: " + swap.describe() + " — needs your answer");
+                        ? t("Cook instead: ") + CookWorkspaceText.mealDescription(swap)
+                        : t("Not approved: ") + CookWorkspaceText.mealDescription(swap) + t(". Keep the usual plan meal unless accepted."));
                 tvReason.setVisibility(View.VISIBLE);
             } else if (delivery.getReason() != null && !delivery.getReason().trim().isEmpty()) {
                 tvReason.setText("cook".equals(delivery.getToggledBy())
-                        ? "Your note: " + delivery.getReason()
-                        : "Customer's note: " + delivery.getReason());
+                        ? t("Your note: ") + delivery.getReason()
+                        : t("Customer's note: ") + delivery.getReason());
                 tvReason.setVisibility(View.VISIBLE);
             } else {
-                tvReason.setVisibility(View.GONE);
+                tvReason.setText(delivery.needsCooking()
+                        ? (delivery.getMealSummary() == null || delivery.getMealSummary().trim().isEmpty()
+                            ? t("Prepare the usual plan meal.") : delivery.getMealSummary()) : "");
+                tvReason.setVisibility(delivery.needsCooking() ? View.VISIBLE : View.GONE);
             }
 
             String phone = delivery.getCustomerPhone();
@@ -342,17 +399,21 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
             // Same button, repurposed when there is a swap waiting: an unanswered
             // request is the only thing on this row the cook has to decide, and a
             // second button would make the common row (no swap) busier for nothing.
-            if (swap != null && swap.isPending()) {
-                btnSchedule.setText("Answer swap");
+            if (swap != null && swap.isPending() && swap.canRespond()) {
+                btnSchedule.setText("Review meal change");
                 btnSchedule.setOnClickListener(v -> promptSwapDecision(delivery, swap));
             } else {
-                btnSchedule.setText("Schedule");
+                btnSchedule.setText("View delivery / update");
                 btnSchedule.setOnClickListener(v -> startActivity(SubscriptionCalendarActivity.intentFor(
                         TodayDeliveriesActivity.this, delivery.getSubscriptionId(), delivery.getPlanName())));
             }
 
             layoutDeliveries.addView(row);
         }
+    }
+
+    private int deliveryGroup(TodayDeliveriesResponse.Delivery delivery) {
+        return delivery.needsCooking() ? 0 : delivery.isDelivered() ? 1 : "sent".equals(delivery.getStatus()) ? 2 : 3;
     }
 
     /**
@@ -364,16 +425,16 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
      */
     private void promptSwapDecision(TodayDeliveriesResponse.Delivery delivery,
                                     com.tiffincraft.app.models.CustomMeal swap) {
-        String who = delivery.getCustomerName() != null ? delivery.getCustomerName() : "This customer";
+        String who = delivery.getCustomerName() != null ? delivery.getCustomerName() : t("This customer");
 
         new com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-                .setTitle("Cook something else?")
-                .setMessage(who + " asked for:\n\n" + swap.describe()
-                        + "\n\nAccept and this replaces their plan meal for this day only. "
-                        + "Decline and they get the usual plan meal — either way they're charged the same.")
-                .setPositiveButton("Accept", (d, w) -> sendSwapDecision(swap.getRequestId(), "accept"))
-                .setNegativeButton("Decline", (d, w) -> sendSwapDecision(swap.getRequestId(), "decline"))
-                .setNeutralButton("Later", null)
+                .setTitle(t("Cook something else?"))
+                .setMessage(who + t(" asked for:\n\n") + CookWorkspaceText.mealDescription(swap)
+                        + t("\n\nAccept and this replaces their plan meal for this day only. ")
+                        + t("Decline and they get the usual plan meal — either way they're charged the same."))
+                .setPositiveButton(t("Accept"), (d, w) -> sendSwapDecision(swap.getRequestId(), "accept"))
+                .setNegativeButton(t("Decline"), (d, w) -> sendSwapDecision(swap.getRequestId(), "decline"))
+                .setNeutralButton(t("Later"), null)
                 .show();
     }
 
@@ -389,8 +450,9 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
                         com.tiffincraft.app.models.SubscriptionActionResponse b = response.body();
                         boolean ok = response.isSuccessful() && b != null && b.isSuccess();
                         Toast.makeText(TodayDeliveriesActivity.this,
-                                b != null && b.getMessage() != null ? b.getMessage()
-                                        : (ok ? "Answered." : "Couldn't send that."),
+                                !response.isSuccessful() ? com.tiffincraft.app.utils.ApiErrorMessage.from(response, t("Couldn't send that."))
+                                : b != null && b.getMessage() != null ? b.getMessage()
+                                        : (ok ? t("Answered.") : t("Couldn't send that.")),
                                 Toast.LENGTH_LONG).show();
                         // Re-read rather than patch the row: the summary counters
                         // move too, and the swap may have expired past its cutoff.
@@ -400,14 +462,16 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
                     @Override
                     public void onFailure(@NonNull Call<com.tiffincraft.app.models.SubscriptionActionResponse> call,
                                           @NonNull Throwable t) {
-                        Toast.makeText(TodayDeliveriesActivity.this, "Network error", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(TodayDeliveriesActivity.this, t("Network error"), Toast.LENGTH_SHORT).show();
                     }
                 });
     }
 
     private void applyStatusChip(TodayDeliveriesResponse.Delivery delivery, TextView chip, View accent) {
         // The wording is the server's — one vocabulary for both sides.
-        chip.setText(delivery.getLabel() != null ? delivery.getLabel() : delivery.getStatus());
+        chip.setText(t(delivery.isDelivered() ? "Completed" : delivery.isCustomerSkipped() ? "Customer skipped"
+                : delivery.isCookUnavailable() ? "Unable to deliver" : delivery.isMissed() ? "Missed"
+                : "sent".equals(delivery.getStatus()) ? "Sent" : "Scheduled"));
 
         int chipBg;
         int chipText;
@@ -447,25 +511,25 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         android.widget.EditText etReason = input.findViewById(R.id.etReason);
 
         new MaterialAlertDialogBuilder(this)
-                .setTitle("Close the kitchen on " + pretty + "?")
-                .setMessage("This affects EVERY subscriber expecting a meal that day, not just one — "
-                        + "no meals will be delivered.\n\n"
-                        + "Nobody is charged for it, and every subscription runs one day longer instead. "
-                        + "You can reopen the day until " + cutoffLabel + " tonight.")
+                .setTitle(t("Close the kitchen on ") + pretty + "?")
+                .setMessage(t("This affects EVERY subscriber expecting a meal that day, not just one — ")
+                        + t("no meals will be delivered.\n\n")
+                        + t("Nobody is charged for it, and every subscription runs one day longer instead. ")
+                        + t("You can reopen the day until ") + cutoffLabel + t(" tonight."))
                 .setView(input)
-                .setPositiveButton("Close the kitchen", (d, w) ->
+                .setPositiveButton(t("Close the kitchen"), (d, w) ->
                         setUnavailable(date, etReason.getText().toString().trim()))
-                .setNegativeButton("Keep cooking", null)
+                .setNegativeButton(t("Keep cooking"), null)
                 .show();
     }
 
     private void confirmReopen(String date, String pretty) {
         new MaterialAlertDialogBuilder(this)
-                .setTitle("Reopen " + pretty + "?")
-                .setMessage("Deliveries go back to normal for every subscriber who hadn't already "
-                        + "skipped that day themselves.")
-                .setPositiveButton("Reopen the day", (d, w) -> clearUnavailable(date))
-                .setNegativeButton("Leave it closed", null)
+                .setTitle(t("Reopen ") + pretty + "?")
+                .setMessage(t("Deliveries go back to normal for every subscriber who hadn't already ")
+                        + t("skipped that day themselves."))
+                .setPositiveButton(t("Reopen the day"), (d, w) -> clearUnavailable(date))
+                .setNegativeButton(t("Leave it closed"), null)
                 .show();
     }
 
@@ -478,7 +542,7 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         if (reason != null && !reason.isEmpty()) body.addProperty("reason", reason);
 
         apiService.setCookDailyUnavailability("Bearer " + sessionManager.getToken(), body)
-                .enqueue(dayActionCallback("Couldn't close that day. Please try again."));
+                .enqueue(dayActionCallback(t("Couldn't close that day. Please try again.")));
     }
 
     private void clearUnavailable(String date) {
@@ -486,7 +550,7 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
         actionInFlight = true;
 
         apiService.clearCookDailyUnavailability("Bearer " + sessionManager.getToken(), date)
-                .enqueue(dayActionCallback("Couldn't reopen that day. Please try again."));
+                .enqueue(dayActionCallback(t("Couldn't reopen that day. Please try again.")));
     }
 
     private Callback<DayActionResponse> dayActionCallback(String fallbackMessage) {
@@ -510,7 +574,7 @@ public class TodayDeliveriesActivity extends AppCompatActivity {
             @Override
             public void onFailure(@NonNull Call<DayActionResponse> call, @NonNull Throwable t) {
                 actionInFlight = false;
-                Toast.makeText(TodayDeliveriesActivity.this, "Network error. Try again.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(TodayDeliveriesActivity.this, t("Network error. Try again."), Toast.LENGTH_SHORT).show();
             }
         };
     }

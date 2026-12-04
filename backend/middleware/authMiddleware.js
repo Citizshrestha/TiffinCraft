@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import db from "../config/db.js";
+import { computePasswordFingerprint } from "../utils/jwt.js";
 
 const verifyToken = async (req, res, next) => {
     const authHeader = req.headers.authorization;
@@ -19,12 +20,20 @@ const verifyToken = async (req, res, next) => {
 
     try {
         const [users] = await db.promise().query(
-            "SELECT id, role, is_active FROM users WHERE id = ? LIMIT 1",
+            "SELECT id, role, is_active, password_hash FROM users WHERE id = ? LIMIT 1",
             [decoded.id]
         );
         const currentUser = users[0];
         if (!currentUser || !currentUser.is_active) {
             return res.status(401).json({ message: "Account is inactive or no longer exists" });
+        }
+
+        // Invalidate tokens issued prior to a password change or reset.
+        if (typeof currentUser.password_hash === "string") {
+            const expectedFp = computePasswordFingerprint(currentUser.password_hash);
+            if (!decoded.pwd_fp || decoded.pwd_fp !== expectedFp) {
+                return res.status(401).json({ message: "Session expired. Please log in again." });
+            }
         }
 
         // Never trust a role cached in a week-old token. Admin role changes and

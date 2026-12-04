@@ -1,6 +1,8 @@
 import db from "../config/db.js";
 import { createNotification, notifyNewOrder } from "../utils/notificationHelper.js";
 
+const MAX_CART_QTY = 100;
+
 // GET /api/cart — get current user's full cart, grouped by cook
 export const getCart = async (req, res) => {
     try {
@@ -19,13 +21,12 @@ export const getCart = async (req, res) => {
             [customerId]
         );
 
-        // Group by cook
         const grouped = {};
         let grandTotal = 0;
 
         for (const row of rows) {
-            const lineTotal = parseFloat(row.price) * row.quantity;
-            grandTotal += lineTotal;
+            const lineTotal = Number((parseFloat(row.price) * row.quantity).toFixed(2));
+            grandTotal = Number((grandTotal + lineTotal).toFixed(2));
 
             if (!grouped[row.cook_id]) {
                 grouped[row.cook_id] = {
@@ -46,7 +47,7 @@ export const getCart = async (req, res) => {
                 is_available: !!row.is_available,
                 line_total: lineTotal,
             });
-            grouped[row.cook_id].subtotal += lineTotal;
+            grouped[row.cook_id].subtotal = Number((grouped[row.cook_id].subtotal + lineTotal).toFixed(2));
         }
 
         res.status(200).json({
@@ -62,19 +63,29 @@ export const getCart = async (req, res) => {
 };
 
 // POST /api/cart — add item to cart (or increment if exists)
-// body: { meal_id, quantity (optional, default 1) }
 export const addToCart = async (req, res) => {
     try {
         const customerId = req.user.id;
         const { meal_id, quantity } = req.body;
-        const qty = quantity && quantity > 0 ? quantity : 1;
 
         if (!meal_id) {
             return res.status(400).json({ success: false, message: "meal_id is required" });
         }
 
+        const qty = quantity === undefined || quantity === null ? 1 : Number(quantity);
+        if (!Number.isInteger(qty) || qty < 1 || qty > MAX_CART_QTY) {
+            return res.status(400).json({
+                success: false,
+                message: `quantity must be a whole number between 1 and ${MAX_CART_QTY}`
+            });
+        }
+
         const [meals] = await db.promise().query(
-            "SELECT id, cook_id, is_available FROM meals WHERE id = ?",
+            `SELECT m.id, m.cook_id, m.is_available
+             FROM meals m
+             JOIN users u ON u.id = m.cook_id
+             JOIN cook_profiles cp ON cp.user_id = m.cook_id
+             WHERE m.id = ? AND u.is_active = TRUE AND cp.is_approved = TRUE`,
             [meal_id]
         );
         if (meals.length === 0) {
@@ -84,12 +95,26 @@ export const addToCart = async (req, res) => {
             return res.status(400).json({ success: false, message: "Meal is currently unavailable" });
         }
         const cookId = meals[0].cook_id;
+        if (Number(cookId) === Number(customerId)) {
+            return res.status(400).json({ success: false, message: "You cannot order from your own kitchen" });
+        }
+
+        const [[existing]] = await db.promise().query(
+            "SELECT quantity FROM cart_items WHERE customer_id = ? AND meal_id = ?",
+            [customerId, meal_id]
+        );
+        if (existing && Number(existing.quantity) + qty > MAX_CART_QTY) {
+            return res.status(400).json({
+                success: false,
+                message: `Maximum quantity per item is ${MAX_CART_QTY}`
+            });
+        }
 
         await db.promise().query(
             `INSERT INTO cart_items (customer_id, meal_id, cook_id, quantity)
              VALUES (?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)`,
-            [customerId, meal_id, cookId, qty]
+             ON DUPLICATE KEY UPDATE quantity = LEAST(quantity + VALUES(quantity), ?)`,
+            [customerId, meal_id, cookId, qty, MAX_CART_QTY]
         );
 
         res.status(200).json({ success: true, message: "Added to cart" });
@@ -99,21 +124,24 @@ export const addToCart = async (req, res) => {
     }
 };
 
-// PUT /api/cart/:cartItemId — set absolute quantity (used by +/- stepper)
-// body: { quantity }
+// PUT /api/cart/:cartItemId — set absolute quantity
 export const updateCartItem = async (req, res) => {
     try {
         const customerId = req.user.id;
         const { cartItemId } = req.params;
         const { quantity } = req.body;
 
-        if (quantity === undefined || quantity < 1) {
-            return res.status(400).json({ success: false, message: "quantity must be at least 1" });
+        const qty = Number(quantity);
+        if (!Number.isInteger(qty) || qty < 1 || qty > MAX_CART_QTY) {
+            return res.status(400).json({
+                success: false,
+                message: `quantity must be a whole number between 1 and ${MAX_CART_QTY}`
+            });
         }
 
         const [result] = await db.promise().query(
             "UPDATE cart_items SET quantity = ? WHERE id = ? AND customer_id = ?",
-            [quantity, cartItemId, customerId]
+            [qty, cartItemId, customerId]
         );
 
         if (result.affectedRows === 0) {
@@ -161,11 +189,7 @@ export const clearCart = async (req, res) => {
     }
 };
 
-// POST /api/cart/checkout — convert cart into one order per cook
-// Customer may order meals from Cook A and Cook B in the same cart.
-// Each cook gets their own order + in-app + FCM push notification.
-// body: { delivery_address, delivery_latitude, delivery_longitude,
-//         special_instructions (optional), payment_method (optional: cod|online) }
+// POST /api/cart/checkout — convert cart into one order per cook atomically
 export const checkoutCart = async (req, res) => {
     const conn = await db.promise().getConnection();
     try {
@@ -178,7 +202,7 @@ export const checkoutCart = async (req, res) => {
             payment_method,
         } = req.body;
 
-        if (!delivery_address) {
+        if (!delivery_address || !String(delivery_address).trim()) {
             return res.status(400).json({ success: false, message: "delivery_address is required" });
         }
 
@@ -191,29 +215,39 @@ export const checkoutCart = async (req, res) => {
             });
         }
 
+        await conn.beginTransaction();
+
+        // Lock cart items inside the transaction so concurrent double-taps cannot create duplicate orders
         const [cartRows] = await conn.query(
-            `SELECT ci.id AS cart_item_id, ci.meal_id, ci.cook_id, ci.quantity,
-                    m.price, m.is_available, m.name AS meal_name
+            `SELECT ci.id AS cart_item_id, ci.meal_id, m.cook_id AS cook_id, ci.quantity,
+                    m.price, m.is_available, m.name AS meal_name,
+                    u.is_active AS cook_active, cp.is_approved AS cook_approved
              FROM cart_items ci
              JOIN meals m ON ci.meal_id = m.id
-             WHERE ci.customer_id = ?`,
+             JOIN users u ON u.id = m.cook_id
+             JOIN cook_profiles cp ON cp.user_id = m.cook_id
+             WHERE ci.customer_id = ?
+             FOR UPDATE`,
             [customerId]
         );
 
         if (cartRows.length === 0) {
+            await conn.rollback();
             return res.status(400).json({ success: false, message: "Cart is empty" });
         }
 
-        const unavailable = cartRows.filter(r => !r.is_available);
+        const unavailable = cartRows.filter(
+            (r) => !r.is_available || !r.cook_active || !r.cook_approved || r.quantity < 1 || r.quantity > MAX_CART_QTY
+        );
         if (unavailable.length > 0) {
+            await conn.rollback();
             return res.status(400).json({
                 success: false,
                 message: "Some items in your cart are no longer available",
-                unavailable_meal_ids: unavailable.map(r => r.meal_id),
+                unavailable_meal_ids: unavailable.map((r) => r.meal_id),
             });
         }
 
-        // Group by cook so Cook A and Cook B each receive their own order
         const byCook = {};
         for (const row of cartRows) {
             if (!byCook[row.cook_id]) byCook[row.cook_id] = [];
@@ -226,18 +260,17 @@ export const checkoutCart = async (req, res) => {
         );
         const customerName = customerRows[0]?.full_name || "A customer";
 
-        await conn.beginTransaction();
-
         const createdOrders = [];
 
         for (const cookId of Object.keys(byCook)) {
             const items = byCook[cookId];
-            const totalAmount = items.reduce(
-                (sum, i) => sum + parseFloat(i.price) * i.quantity,
-                0
+            const totalAmount = Number(
+                items
+                    .reduce((sum, i) => sum + parseFloat(i.price) * Number(i.quantity), 0)
+                    .toFixed(2)
             );
             const mealSummary = items
-                .map(i => `${i.quantity}x ${i.meal_name}`)
+                .map((i) => `${i.quantity}x ${i.meal_name}`)
                 .join(", ");
 
             const [orderResult] = await conn.query(
@@ -250,7 +283,7 @@ export const checkoutCart = async (req, res) => {
                     customerId,
                     cookId,
                     totalAmount,
-                    delivery_address,
+                    String(delivery_address).trim(),
                     delivery_latitude || null,
                     delivery_longitude || null,
                     special_instructions || null,
@@ -273,29 +306,24 @@ export const checkoutCart = async (req, res) => {
                 total_amount: totalAmount,
                 meals: mealSummary,
             });
+        }
 
-            // Real-time socket to that cook only
-            const io = req.app.get("io");
+        await conn.query("DELETE FROM cart_items WHERE customer_id = ?", [customerId]);
+        await conn.commit();
+
+        const io = req.app.get("io");
+        for (const order of createdOrders) {
             if (io) {
-                io.to(`cook_${cookId}`).emit("newOrder", {
-                    orderId,
+                io.to(`cook_${order.cook_id}`).emit("newOrder", {
+                    orderId: order.order_id,
                     customerId,
                     customerName,
-                    mealSummary,
-                    total_amount: totalAmount,
+                    mealSummary: order.meals,
+                    total_amount: order.total_amount,
                     delivery_address,
                     payment_method: selectedPaymentMethod,
                 });
             }
-        }
-
-        // Clear the cart now that orders are created
-        await conn.query("DELETE FROM cart_items WHERE customer_id = ?", [customerId]);
-
-        await conn.commit();
-
-        // In-app + FCM push to each cook after commit (one notification per cook)
-        for (const order of createdOrders) {
             try {
                 await createNotification(
                     order.cook_id,

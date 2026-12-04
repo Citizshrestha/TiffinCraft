@@ -28,7 +28,7 @@
 
 ALTER TABLE subscription_daily_log
     MODIFY COLUMN status
-        ENUM('scheduled','customer_skipped','cook_unavailable','delivered','missed','sent')
+        ENUM('scheduled','customer_skipped','cook_unavailable','delivered','missed','sent','cook_delivery_unavailable')
         NOT NULL DEFAULT 'scheduled';
 
 -- No backfill. A past day that was settled as 'delivered' or 'missed' by the

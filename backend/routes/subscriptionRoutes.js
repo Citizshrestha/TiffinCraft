@@ -36,6 +36,10 @@ import {
 import { uploadSingle, handleUploadError } from "../middleware/uploadMiddleware.js";
 
 const router = Router();
+import { getWorkspacePreferences, saveWorkspacePreferences } from '../controllers/cookWorkspaceController.js';
+
+router.get('/cook/workspace-preferences', protect, roleOnly('cook'), getWorkspacePreferences);
+router.put('/cook/workspace-preferences', protect, roleOnly('cook'), saveWorkspacePreferences);
 
 
 router.get("/cook/requests", protect, roleOnly("cook"), getCookSubscriptionRequests);

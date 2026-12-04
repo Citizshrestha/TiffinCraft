@@ -49,6 +49,23 @@ public class NotificationActivity extends AppCompatActivity {
     private List<Notification> notificationList;
     private SessionManager sessionManager;
     private ApiService apiService;
+    private boolean visible;
+    private final io.socket.emitter.Emitter.Listener newInboxNotification = args -> runOnUiThread(() -> {
+        if (visible && !isFinishing()) fetchNotifications();
+    });
+
+    @Override protected void onResume() {
+        super.onResume();
+        visible = true;
+        com.tiffincraft.app.utils.SocketManager.getInstance(this).onNewNotification(newInboxNotification);
+        if (apiService != null) fetchNotifications();
+    }
+
+    @Override protected void onPause() {
+        visible = false;
+        com.tiffincraft.app.utils.SocketManager.getInstance(this).off("newNotification", newInboxNotification);
+        super.onPause();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -97,6 +114,11 @@ public class NotificationActivity extends AppCompatActivity {
         Intent intent = null;
 
         switch (type) {
+            case "cook_workspace_reminder":
+                if ("cook".equals(new com.tiffincraft.app.session.SessionManager(this).getRole())) {
+                    startActivity(com.tiffincraft.app.activities.cook.TodayDeliveriesActivity.intentFor(this, null));
+                }
+                break;
             case "new_order":
             case "order_status":
             case "payment_verified":

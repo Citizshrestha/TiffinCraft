@@ -86,6 +86,41 @@ CREATE TABLE IF NOT EXISTS meals (
     INDEX idx_in_subscription (in_subscription)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS meal_categories (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    slug VARCHAR(50) NOT NULL UNIQUE,
+    name VARCHAR(80) NOT NULL,
+    emoji VARCHAR(16),
+    sort_order INT NOT NULL DEFAULT 0,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_meal_category_active_order (is_active, sort_order)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS meal_category_map (
+    meal_id INT NOT NULL,
+    category_id INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (meal_id, category_id),
+    FOREIGN KEY (meal_id) REFERENCES meals(id) ON DELETE CASCADE,
+    FOREIGN KEY (category_id) REFERENCES meal_categories(id) ON DELETE CASCADE,
+    INDEX idx_meal_category_category (category_id, meal_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO meal_categories (slug, name, emoji, sort_order, is_active) VALUES
+    ('nepali', 'Nepali', '🍛', 10, TRUE),
+    ('fast_food', 'Fast Food', '🍕', 20, TRUE),
+    ('healthy', 'Healthy', '🥗', 30, TRUE),
+    ('snacks', 'Snacks', '🥟', 40, TRUE),
+    ('lunch', 'Lunch', '🥘', 50, TRUE),
+    ('desserts', 'Desserts', '🍰', 60, TRUE),
+    ('breakfast', 'Breakfast', '🍳', 70, TRUE),
+    ('dinner', 'Dinner', '🍽️', 80, TRUE),
+    ('beverages', 'Beverages', '🥤', 90, TRUE)
+ON DUPLICATE KEY UPDATE
+    name = VALUES(name), emoji = VALUES(emoji),
+    sort_order = VALUES(sort_order), is_active = VALUES(is_active);
+
 -- ============================================================================
 -- Orders table
 -- ============================================================================
@@ -235,3 +270,20 @@ SELECT 'Database schema created successfully! All tables are ready for productio
 -- INSERT INTO users (full_name, email, phone, password_hash, role) VALUES
 -- ('Test Cook', 'cook@test.com', '1234567890', '$2a$10$...', 'cook'),
 -- ('Test Customer', 'customer@test.com', '9876543210', '$2a$10$...', 'customer');
+
+-- Additive migration. Existing accounts receive no reminders until they opt in.
+CREATE TABLE IF NOT EXISTS cook_workspace_preferences (
+    cook_id INT PRIMARY KEY,
+    reminders_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    reminder_hour TINYINT UNSIGNED NOT NULL DEFAULT 18,
+    language VARCHAR(2) NOT NULL DEFAULT 'en',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- One durable reminder claim per cook and Nepal calendar date.
+CREATE TABLE IF NOT EXISTS cook_workspace_reminders (
+    cook_id INT NOT NULL,
+    reminder_date DATE NOT NULL,
+    notification_id INT NOT NULL,
+    PRIMARY KEY (cook_id, reminder_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

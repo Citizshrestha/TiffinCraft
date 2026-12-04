@@ -1,50 +1,30 @@
 import db from "../config/db.js";
 import {
-    deleteFromCloudinary,
-    extractPublicId
+    isOwnedCloudinaryAsset,
+    safeDeleteCloudinaryUrl,
+    sanitizeFolderName
 } from "../services/uploadService.js";
 import { createNotification } from "../utils/notificationHelper.js";
 import { isOnline } from "../utils/onlineUsers.js";
 
-/**
- * Normalize a chat_messages row for JSON clients.
- * MySQL BOOLEAN/TINYINT comes out as 0/1; Android Gson fails to map that onto
- * a Java boolean, which breaks load/send even when the row was saved correctly.
- */
 const normalizeMessage = (row) => {
     if (!row) return row;
     return {
         ...row,
         is_read: row.is_read === true || row.is_read === 1 || row.is_read === "1",
-        is_edited: !!(row.edited_at),
+        is_edited: !!row.edited_at,
         is_deleted: row.is_deleted === true || row.is_deleted === 1 || row.is_deleted === "1"
     };
 };
 
-/**
- * Structured card message types. These are written ONLY by the subscription
- * controllers via utils/subscriptionEvents.js — never by POST /messages, which
- * still validates against its own `allowedTypes`. That is deliberate: if a
- * client could post a `subscription_update` card, a customer could forge an
- * "accepted" bubble in their own thread.
- */
 const CARD_MESSAGE_TYPES = ["subscription_request", "subscription_update", "custom_meal_request"];
 
-/**
- * Attach CURRENT status to card messages.
- *
- * `metadata` is a snapshot taken when the card was posted, so an old card in the
- * scrollback would otherwise still say "requested" and still offer the cook an
- * Accept button for a request answered days ago. Two batched queries (only when
- * cards are actually present) give every card its live row state, and the app
- * renders buttons off `live_status`, not off the snapshot.
- */
 const attachLiveCardState = async (messages) => {
-    const cards = messages.filter(m => CARD_MESSAGE_TYPES.includes(m.message_type) && m.reference_id);
+    const cards = messages.filter((m) => CARD_MESSAGE_TYPES.includes(m.message_type) && m.reference_id);
     if (cards.length === 0) return messages;
 
-    const subIds = [...new Set(cards.filter(c => c.reference_type === "subscription").map(c => c.reference_id))];
-    const cmrIds = [...new Set(cards.filter(c => c.reference_type === "custom_meal_request").map(c => c.reference_id))];
+    const subIds = [...new Set(cards.filter((c) => c.reference_type === "subscription").map((c) => c.reference_id))];
+    const cmrIds = [...new Set(cards.filter((c) => c.reference_type === "custom_meal_request").map((c) => c.reference_id))];
 
     const subState = new Map();
     if (subIds.length > 0) {
@@ -72,46 +52,39 @@ const attachLiveCardState = async (messages) => {
         for (const r of rows) cmrState.set(r.id, r);
     }
 
-    return messages.map(m => {
+    return messages.map((m) => {
         if (!CARD_MESSAGE_TYPES.includes(m.message_type) || !m.reference_id) return m;
         const live = m.reference_type === "subscription"
             ? subState.get(m.reference_id)
             : cmrState.get(m.reference_id);
-        // A deleted subscription/request leaves the card as a plain bubble with
-        // no buttons rather than a card pointing at nothing.
         return { ...m, live_status: live ? live.status : null, live: live || null };
     });
 };
 
-/**
- * Best-effort Cloudinary cleanup for chat image/video URLs.
- */
-const deleteChatMediaFromCloudinary = async (mediaUrl, messageType) => {
-    if (!mediaUrl || typeof mediaUrl !== "string") return;
-    if (!mediaUrl.includes("cloudinary.com")) return;
+async function getUserChatMediaPrefixes(userId) {
+    const [users] = await db.promise().query(
+        "SELECT full_name, email, role FROM users WHERE id = ?",
+        [userId]
+    );
+    if (users.length === 0) return [];
+    const u = users[0];
+    const role = sanitizeFolderName(u.role || "user");
+    const username = sanitizeFolderName(u.full_name || u.email || String(userId));
+    return [`${role}/${username}/chats/images`, `${role}/${username}/chats/videos`];
+}
 
-    const publicId = extractPublicId(mediaUrl);
-    if (!publicId) return;
+const deleteChatMediaFromCloudinary = async (mediaUrl, messageType, allowedPrefixes) => {
+    if (!mediaUrl || typeof mediaUrl !== "string") return;
+    if (!Array.isArray(allowedPrefixes) || allowedPrefixes.length === 0) return;
 
     const resourceType = messageType === "video" ? "video" : "image";
     try {
-        await deleteFromCloudinary(publicId, resourceType);
+        await safeDeleteCloudinaryUrl(mediaUrl, allowedPrefixes, resourceType);
     } catch (err) {
         console.warn("Cloudinary chat media delete failed:", err.message);
-        // Fallback: try the other resource type once
-        try {
-            const fallback = resourceType === "video" ? "image" : "video";
-            await deleteFromCloudinary(publicId, fallback);
-        } catch (err2) {
-            console.warn("Cloudinary fallback delete failed:", err2.message);
-        }
     }
 };
 
-/**
- * Verify the authenticated user is a participant of the conversation.
- * Returns the conversation row or null.
- */
 const getConversationForUser = async (conversationId, userId) => {
     const [rows] = await db.promise().query(
         `SELECT id, customer_id, cook_id
@@ -124,8 +97,7 @@ const getConversationForUser = async (conversationId, userId) => {
 
 /**
  * GET /chat/conversations
- * List all conversations for the authenticated user with the other
- * participant's info, last message preview, and unread count.
+ * Phone numbers are only disclosed when an order or subscription relationship exists.
  */
 export const getConversations = async (req, res) => {
     try {
@@ -143,7 +115,12 @@ export const getConversations = async (req, res) => {
                 u.full_name     AS other_user_name,
                 u.profile_image AS other_user_image,
                 u.role          AS other_user_role,
-                u.phone         AS other_user_phone,
+                CASE
+                    WHEN EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id AND o.cook_id = c.cook_id)
+                      OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.customer_id = c.customer_id AND s.cook_id = c.cook_id)
+                    THEN u.phone
+                    ELSE NULL
+                END             AS other_user_phone,
                 lm.message_type AS last_message_type,
                 lm.content      AS last_message_content,
                 lm.sender_id    AS last_message_sender_id,
@@ -162,7 +139,7 @@ export const getConversations = async (req, res) => {
             [userId, userId, userId, userId, search, like]
         );
 
-        const conversations = rows.map(row => ({
+        const conversations = rows.map((row) => ({
             ...row,
             is_online: isOnline(row.other_user_id)
         }));
@@ -175,17 +152,16 @@ export const getConversations = async (req, res) => {
         console.error("getConversations error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
 /**
  * POST /chat/conversations
- * Body: { other_user_id }
- * Get or create a conversation between the authenticated user and other_user_id.
- * One participant must be a customer and the other a cook.
+ * Customers can start a chat with any active approved cook.
+ * Cooks can only open a conversation with a customer who already has an order,
+ * subscription, or existing conversation with their kitchen.
  */
 export const getOrCreateConversation = async (req, res) => {
     try {
@@ -200,7 +176,6 @@ export const getOrCreateConversation = async (req, res) => {
             });
         }
 
-        // Validate the other user exists and determine roles
         const [others] = await db.promise().query(
             "SELECT id, role FROM users WHERE id = ? AND is_active = TRUE",
             [otherUserId]
@@ -222,6 +197,21 @@ export const getOrCreateConversation = async (req, res) => {
         } else if (userRole === "cook" && otherRole === "customer") {
             customerId = otherUserId;
             cookId = userId;
+
+            const [[relationship]] = await db.promise().query(
+                `SELECT (
+                    EXISTS(SELECT 1 FROM conversations WHERE customer_id = ? AND cook_id = ?) OR
+                    EXISTS(SELECT 1 FROM orders WHERE customer_id = ? AND cook_id = ?) OR
+                    EXISTS(SELECT 1 FROM subscriptions WHERE customer_id = ? AND cook_id = ?)
+                ) AS related`,
+                [customerId, cookId, customerId, cookId, customerId, cookId]
+            );
+            if (!relationship?.related) {
+                return res.status(403).json({
+                    success: false,
+                    message: "You can only start a conversation with customers who have ordered from or messaged your kitchen."
+                });
+            }
         } else {
             return res.status(400).json({
                 success: false,
@@ -229,7 +219,6 @@ export const getOrCreateConversation = async (req, res) => {
             });
         }
 
-        // Get existing or create new (atomic via unique key)
         await db.promise().query(
             `INSERT INTO conversations (customer_id, cook_id)
              VALUES (?, ?)
@@ -241,7 +230,12 @@ export const getOrCreateConversation = async (req, res) => {
             `SELECT c.id, c.customer_id, c.cook_id, c.last_message_at,
                     u.id AS other_user_id, u.full_name AS other_user_name,
                     u.profile_image AS other_user_image, u.role AS other_user_role,
-                    u.phone AS other_user_phone
+                    CASE
+                        WHEN EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id AND o.cook_id = c.cook_id)
+                          OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.customer_id = c.customer_id AND s.cook_id = c.cook_id)
+                        THEN u.phone
+                        ELSE NULL
+                    END AS other_user_phone
              FROM conversations c
              JOIN users u ON u.id = ?
              WHERE c.customer_id = ? AND c.cook_id = ?`,
@@ -256,16 +250,11 @@ export const getOrCreateConversation = async (req, res) => {
         console.error("getOrCreateConversation error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-/**
- * GET /chat/conversations/:conversationId/messages?before_id=&limit=
- * Paginated messages, newest page first (use before_id to page back).
- */
 export const getMessages = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -281,9 +270,7 @@ export const getMessages = async (req, res) => {
             });
         }
 
-        const baseSelect =
-            `SELECT * FROM chat_messages
-             WHERE conversation_id = ?`;
+        const baseSelect = `SELECT * FROM chat_messages WHERE conversation_id = ?`;
         const params = [conversationId];
 
         let whereExtra = "";
@@ -300,7 +287,6 @@ export const getMessages = async (req, res) => {
             params
         );
 
-        // Return in chronological order
         rows.reverse();
 
         const messages = await attachLiveCardState(rows.map(normalizeMessage));
@@ -314,8 +300,7 @@ export const getMessages = async (req, res) => {
         console.error("getMessages error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -328,11 +313,6 @@ const fetchMessageById = async (messageId) => {
     return rows[0] || null;
 };
 
-/**
- * POST /chat/conversations/:conversationId/messages
- * Body: { message_type?, content?, call_duration_seconds? }
- * Persists a message and emits it over Socket.IO to the conversation room.
- */
 export const sendMessage = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -358,11 +338,24 @@ export const sendMessage = async (req, res) => {
             });
         }
 
-        if ((messageType === "image" || messageType === "video") && (!content || content.length === 0)) {
-            return res.status(400).json({
-                success: false,
-                message: "Media URL is required."
-            });
+        if (messageType === "image" || messageType === "video") {
+            if (!content || content.length === 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Media URL is required."
+                });
+            }
+            const senderPrefixes = await getUserChatMediaPrefixes(userId);
+            if (
+                !isOwnedCloudinaryAsset(content, senderPrefixes, {
+                    allowedResourceTypes: [messageType]
+                })
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid media URL. Upload chat attachments through /api/upload/chat-media first."
+                });
+            }
         }
 
         if (content && content.length > 5000) {
@@ -399,7 +392,6 @@ export const sendMessage = async (req, res) => {
         const saved = await fetchMessageById(messageId);
         const message = normalizeMessage(saved);
 
-        // Real-time delivery to the conversation room and recipient's user room
         const recipientId = conversation.customer_id === userId
             ? conversation.cook_id
             : conversation.customer_id;
@@ -424,9 +416,6 @@ export const sendMessage = async (req, res) => {
             });
         }
 
-        // Persist a notification too, so it still shows up (bell icon, badge count)
-        // if the recipient isn't connected to the socket when the message arrives.
-        // The extra.pushData enables FCM deep-link to ChatActivity on Android.
         await createNotification(
             recipientId,
             `New message from ${senderName}`,
@@ -453,17 +442,11 @@ export const sendMessage = async (req, res) => {
         console.error("sendMessage error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-/**
- * PUT /chat/conversations/:conversationId/messages/:messageId
- * Body: { content }
- * Edit a text message you sent.
- */
 export const editMessage = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -559,7 +542,6 @@ export const editMessage = async (req, res) => {
 
         const saved = await fetchMessageById(messageId);
         const message = normalizeMessage(saved);
-        // If schema has no edited_at, still flag as edited for clients
         if (!message.is_edited) {
             message.is_edited = true;
         }
@@ -578,16 +560,11 @@ export const editMessage = async (req, res) => {
         console.error("editMessage error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-/**
- * DELETE /chat/conversations/:conversationId/messages/:messageId
- * Delete a message (text/image/video) you sent. Removes Cloudinary media when applicable.
- */
 export const deleteMessage = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -641,14 +618,11 @@ export const deleteMessage = async (req, res) => {
             });
         }
 
-        // Call log rows can also be deleted by the sender if desired;
-        // primarily used for text/image/video.
         if (row.message_type === "image" || row.message_type === "video") {
-            await deleteChatMediaFromCloudinary(row.content, row.message_type);
+            const senderPrefixes = await getUserChatMediaPrefixes(userId);
+            await deleteChatMediaFromCloudinary(row.content, row.message_type, senderPrefixes);
         }
 
-        // Soft delete: keep the row so both participants see a
-        // "This message was deleted" placeholder instead of a gap.
         await db.promise().query(
             `UPDATE chat_messages
              SET is_deleted = TRUE, content = NULL
@@ -676,17 +650,11 @@ export const deleteMessage = async (req, res) => {
         console.error("deleteMessage error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-/**
- * DELETE /chat/conversations/:conversationId/messages
- * Body: { message_ids: number[] }
- * Soft-delete multiple messages you sent in one request (bulk selection UI).
- */
 export const deleteMessages = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -727,10 +695,11 @@ export const deleteMessages = async (req, res) => {
         }
 
         const deletableIds = rows.map((r) => r.id);
+        const senderPrefixes = await getUserChatMediaPrefixes(userId);
 
         for (const row of rows) {
             if (row.message_type === "image" || row.message_type === "video") {
-                await deleteChatMediaFromCloudinary(row.content, row.message_type);
+                await deleteChatMediaFromCloudinary(row.content, row.message_type, senderPrefixes);
             }
         }
 
@@ -763,16 +732,11 @@ export const deleteMessages = async (req, res) => {
         console.error("deleteMessages error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-/**
- * PUT /chat/conversations/:conversationId/read
- * Mark all messages from the other participant as read.
- */
 export const markConversationRead = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -793,7 +757,6 @@ export const markConversationRead = async (req, res) => {
             [conversationId, userId]
         );
 
-        // Notify the other participant their messages were read
         const io = req.app.get("io");
         if (io) {
             io.to(`chat_${conversationId}`).emit("chatMessagesRead", {
@@ -810,16 +773,11 @@ export const markConversationRead = async (req, res) => {
         console.error("markConversationRead error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-/**
- * GET /chat/unread-count
- * Total unread chat messages for the authenticated user (for badges).
- */
 export const getUnreadCount = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -842,17 +800,11 @@ export const getUnreadCount = async (req, res) => {
         console.error("getUnreadCount error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-/**
- * GET /chat/contacts
- * Users the authenticated user can start a chat with.
- * Customers see cooks they've ordered from; cooks see customers who ordered from them.
- */
 export const getChatContacts = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -864,32 +816,35 @@ export const getChatContacts = async (req, res) => {
         let params;
 
         if (userRole === "customer") {
-            // A customer can start a chat with ANY active cook, not only cooks they
-            // have already ordered from (that older rule left new customers with an
-            // empty contact list and nobody to message).
             query =
-                `SELECT u.id, u.full_name, u.profile_image, u.role, u.phone
+                `SELECT u.id, u.full_name, u.profile_image, u.role
                  FROM users u
-                 WHERE u.role = 'cook' AND u.is_active = TRUE
-                   AND (? = '' OR u.full_name LIKE ?)
+                 JOIN cook_profiles cp ON cp.user_id = u.id
+                 WHERE u.role = 'cook' AND u.is_active = TRUE AND cp.is_approved = TRUE
+                   AND (? = '' OR u.full_name LIKE ? OR cp.kitchen_name LIKE ?)
                  ORDER BY u.full_name ASC
                  LIMIT 100`;
-            params = [search, like];
+            params = [search, like, like];
         } else if (userRole === "cook") {
-            // A cook sees customers who ordered from them or already have a
-            // conversation open — union so neither source is missed.
             query =
-                `SELECT DISTINCT u.id, u.full_name, u.profile_image, u.role, u.phone
+                `SELECT DISTINCT u.id, u.full_name, u.profile_image, u.role,
+                        CASE
+                            WHEN u.id IN (SELECT o.customer_id FROM orders o WHERE o.cook_id = ?)
+                              OR u.id IN (SELECT s.customer_id FROM subscriptions s WHERE s.cook_id = ?)
+                            THEN u.phone
+                            ELSE NULL
+                        END AS phone
                  FROM users u
                  WHERE u.role = 'customer' AND u.is_active = TRUE
                    AND (
                         u.id IN (SELECT o.customer_id FROM orders o WHERE o.cook_id = ?)
+                     OR u.id IN (SELECT s.customer_id FROM subscriptions s WHERE s.cook_id = ?)
                      OR u.id IN (SELECT c.customer_id FROM conversations c WHERE c.cook_id = ?)
                    )
                    AND (? = '' OR u.full_name LIKE ?)
                  ORDER BY u.full_name ASC
                  LIMIT 100`;
-            params = [userId, userId, search, like];
+            params = [userId, userId, userId, userId, userId, search, like];
         } else {
             return res.status(403).json({
                 success: false,
@@ -899,7 +854,7 @@ export const getChatContacts = async (req, res) => {
 
         const [rows] = await db.promise().query(query, params);
 
-        const contacts = rows.map(row => ({
+        const contacts = rows.map((row) => ({
             ...row,
             is_online: isOnline(row.id)
         }));
@@ -912,8 +867,7 @@ export const getChatContacts = async (req, res) => {
         console.error("getChatContacts error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };

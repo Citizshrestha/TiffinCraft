@@ -2,10 +2,6 @@ import db from "../config/db.js";
 import { notifyRefundRequested, notifyRefundFeedbackToCook, notifyRefundProcessed } from "../utils/notificationHelper.js";
 
 const VALID_REASONS = ["failed_delivery", "cook_mistake", "customer_cancelled", "other"];
-// Payment states that mean money actually changed hands — a refund only
-// makes sense against one of these (mirrors cancelOrder's own
-// ['paid','verified'] check for the same reason).
-const REFUNDABLE_PAYMENT_STATUSES = ["paid", "verified"];
 
 // POST /api/refunds/request — cook or customer, protected
 export const requestRefund = async (req, res) => {
@@ -27,28 +23,42 @@ export const requestRefund = async (req, res) => {
         }
         const order = orders[0];
 
-        const belongsToRequester = (userRole === "customer" && order.customer_id === userId)
-            || (userRole === "cook" && order.cook_id === userId);
+        const belongsToRequester =
+            (userRole === "customer" && order.customer_id === userId) ||
+            (userRole === "cook" && order.cook_id === userId);
         if (!belongsToRequester) {
             return res.status(403).json({ success: false, message: "This order does not belong to you." });
-        }
-
-        if (!REFUNDABLE_PAYMENT_STATUSES.includes(order.payment_status)) {
-            return res.status(400).json({ success: false, message: "Cannot request a refund for an order that hasn't been paid." });
-        }
-
-        const [existing] = await db.promise().query(
-            `SELECT id, status FROM refund_requests WHERE order_id = ? AND status IN ('requested', 'under_review', 'approved') LIMIT 1`,
-            [order_id]
-        );
-        if (existing.length > 0) {
-            return res.status(400).json({ success: false, message: `A refund request for this order is already "${existing[0].status}".` });
         }
 
         const [[latestPayment]] = await db.promise().query(
             `SELECT id FROM payments WHERE order_id = ? AND status = 'SUCCESS' ORDER BY id DESC LIMIT 1`,
             [order_id]
         );
+
+        // Require actual confirmed payment: either cook-verified ('verified') or
+        // gateway-confirmed ('paid' backed by a SUCCESS row in `payments`).
+        // An unverified screenshot upload ('paid' with no SUCCESS payment row) is NOT refundable.
+        const isConfirmedPaid =
+            order.payment_status === "verified" ||
+            (order.payment_status === "paid" && Boolean(latestPayment));
+
+        if (!isConfirmedPaid) {
+            return res.status(400).json({
+                success: false,
+                message: "Cannot request a refund until payment has been confirmed or verified."
+            });
+        }
+
+        const [existing] = await db.promise().query(
+            `SELECT id, status FROM refund_requests WHERE order_id = ? AND status IN ('requested', 'under_review', 'approved', 'processed') LIMIT 1`,
+            [order_id]
+        );
+        if (existing.length > 0) {
+            return res.status(400).json({
+                success: false,
+                message: `A refund request for this order is already "${existing[0].status}".`
+            });
+        }
 
         const [result] = await db.promise().query(
             `INSERT INTO refund_requests (order_id, payment_id, requested_by, reason, reason_notes, refund_amount)
@@ -62,8 +72,6 @@ export const requestRefund = async (req, res) => {
             await notifyRefundRequested(admin.id, result.insertId, order_id, requester?.full_name || "A user");
         }
 
-        // Also tell the cook what went wrong so they can correct it — only
-        // when the CUSTOMER filed this, not when the cook filed it themselves.
         if (userRole === "customer") {
             await notifyRefundFeedbackToCook(order.cook_id, order_id, reason, reason_notes);
         }
@@ -75,7 +83,7 @@ export const requestRefund = async (req, res) => {
         });
     } catch (error) {
         console.error("requestRefund error:", error);
-        return res.status(500).json({ success: false, message: "Server error.", error: error.message });
+        return res.status(500).json({ success: false, message: "Server error." });
     }
 };
 
@@ -113,22 +121,17 @@ export const listRefunds = async (req, res) => {
         return res.status(200).json({ success: true, refunds });
     } catch (error) {
         console.error("listRefunds error:", error);
-        return res.status(500).json({ success: false, message: "Server error.", error: error.message });
+        return res.status(500).json({ success: false, message: "Server error." });
     }
 };
 
 // PUT /api/refunds/:id/process — admin only
-// Admin has already issued the refund via the eSewa merchant dashboard (or
-// decided not to) BEFORE calling this — this endpoint only records that
-// decision, it never moves money itself (see migration file header).
 export const processRefund = async (req, res) => {
     try {
         const adminId = req.user.id;
         const { id } = req.params;
         const { status, admin_notes } = req.body;
 
-        // 'under_review' included so admins can flag a request as being looked
-        // at without needing a separate endpoint for that lighter transition.
         const ALLOWED_STATUSES = ["under_review", "approved", "rejected", "processed"];
         if (!status || !ALLOWED_STATUSES.includes(status)) {
             return res.status(400).json({ success: false, message: `status must be one of: ${ALLOWED_STATUSES.join(", ")}` });
@@ -139,6 +142,13 @@ export const processRefund = async (req, res) => {
             return res.status(404).json({ success: false, message: "Refund request not found." });
         }
         const refund = refunds[0];
+
+        if (["rejected", "processed"].includes(refund.status)) {
+            return res.status(409).json({
+                success: false,
+                message: `Refund request has already been "${refund.status}".`
+            });
+        }
 
         const isFinalDecision = status === "approved" || status === "rejected" || status === "processed";
 
@@ -166,6 +176,6 @@ export const processRefund = async (req, res) => {
         return res.status(200).json({ success: true, message: "Refund request updated." });
     } catch (error) {
         console.error("processRefund error:", error);
-        return res.status(500).json({ success: false, message: "Server error.", error: error.message });
+        return res.status(500).json({ success: false, message: "Server error." });
     }
 };

@@ -41,7 +41,7 @@ public class FcmService extends FirebaseMessagingService {
     @Override
     public void onNewToken(String token) {
         super.onNewToken(token);
-        Log.d(TAG, "🔥 New FCM token: " + token);
+        Log.d(TAG, "FCM token refreshed");
 
         SocketManager socketManager = SocketManager.getInstance(this);
         socketManager.setFcmToken(token);
@@ -126,7 +126,10 @@ public class FcmService extends FirebaseMessagingService {
         // they never collide across notification types.
         int requestCode;
 
-        if (isCustomer && ("review_reply".equals(type) || "review_liked".equals(type))
+        if (isCook && "cook_workspace_reminder".equals(type)) {
+            intent = com.tiffincraft.app.activities.cook.TodayDeliveriesActivity.intentFor(this, null);
+            requestCode = 81000;
+        } else if (isCustomer && ("review_reply".equals(type) || "review_liked".equals(type))
                 && reviewIdStr != null && !reviewIdStr.isEmpty()) {
             try {
                 int reviewId = Integer.parseInt(reviewIdStr);

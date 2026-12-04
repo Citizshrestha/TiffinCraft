@@ -556,6 +556,13 @@ public interface ApiService {
     Call<com.tiffincraft.app.models.TodayDeliveriesResponse> getTodayDeliveries(
             @Header("Authorization") String token, @Query("date") String date);
 
+    @GET("subscriptions/cook/workspace-preferences")
+    Call<com.google.gson.JsonObject> getCookWorkspacePreferences(@Header("Authorization") String token);
+
+    @PUT("subscriptions/cook/workspace-preferences")
+    Call<com.google.gson.JsonObject> saveCookWorkspacePreferences(@Header("Authorization") String token,
+            @Body com.google.gson.JsonObject body);
+
     /**
      * Cook closes the kitchen for a whole date. Body is {date, reason?}.
      *

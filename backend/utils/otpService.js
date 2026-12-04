@@ -1,8 +1,16 @@
 import crypto from "crypto";
 import { sendEmail } from "./emailService.js";
 
+export const escapeHtml = (value) =>
+    String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+
 export const generateOTP = () => {
-    return crypto.randomInt(100000, 999999).toString();
+    return crypto.randomInt(100000, 1000000).toString();
 };
 
 export const getOTPExpiry = () => {
@@ -12,10 +20,12 @@ export const getOTPExpiry = () => {
 };
 
 export const sendOTPEmail = async (email, otp, fullName) => {
+    const safeName = escapeHtml(fullName || "there");
+    const safeOtp = escapeHtml(otp);
     const mailOptions = {
         from: `"${process.env.SMTP_FROM_NAME}" <${process.env.SMTP_FROM_EMAIL}>`,
         to: email,
-        subject: 'TiffinCraft — Your OTP Verification Code',
+        subject: "TiffinCraft — Your OTP Verification Code",
         html: `
         <div style="font-family: Arial, sans-serif; max-width: 480px; 
                     margin: auto; padding: 32px; border-radius: 12px;
@@ -31,7 +41,7 @@ export const sendOTPEmail = async (email, otp, fullName) => {
             </div>
 
             <p style="color: #333; font-size: 16px;">
-                Hi <strong>${fullName}</strong>,
+                Hi <strong>${safeName}</strong>,
             </p>
             
             <p style="color: #555; font-size: 15px; line-height: 1.6;">
@@ -45,7 +55,7 @@ export const sendOTPEmail = async (email, otp, fullName) => {
                             padding: 20px 40px;">
                     <span style="font-size: 36px; font-weight: bold; 
                                  letter-spacing: 12px; color: #2E7D32;">
-                        ${otp}
+                        ${safeOtp}
                     </span>
                 </div>
             </div>

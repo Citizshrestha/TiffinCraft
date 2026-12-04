@@ -15,7 +15,8 @@ import { NotificationBell } from "./components/NotificationBell";
 import { ReportsPage } from "./components/ReportsPage";
 import { SettingsPage } from "./components/SettingsPage";
 import { SupportPage } from "./components/SupportPage";
-import { AdminUser, getStoredAdmin, getToken, loginAdmin, logoutAdmin } from "./api/authApi";
+import { AdminUser, getStoredAdmin, getToken, loginAdmin, logoutAdmin, verifyAdminSession } from "./api/authApi";
+import { AUTH_EXPIRED_EVENT, ApiError } from "./api/client";
 import { capitalizeRole } from "./utils/format";
 
 function LoginPage({ onLogin }: { onLogin: (admin: AdminUser) => void }) {
@@ -130,13 +131,47 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const navigate = useNavigate();
 
-  // Restore session on refresh
+  // Subscribe to global 401 expiry events from the API client
   useEffect(() => {
+    const onExpired = () => {
+      setAdmin(null);
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
+  }, []);
+
+  // Restore and verify session against /auth/me on boot
+  useEffect(() => {
+    let active = true;
     const stored = getStoredAdmin();
-    if (stored && getToken()) {
-      setAdmin(stored);
+    const token = getToken();
+    if (!stored || !token) {
+      logoutAdmin();
+      setCheckedSession(true);
+      return;
     }
-    setCheckedSession(true);
+
+    verifyAdminSession()
+      .then((verified) => {
+        if (active) setAdmin(verified);
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 0) {
+          // Transient network failure on refresh — preserve cached view until server responds
+          setAdmin(stored);
+        } else {
+          logoutAdmin();
+          setAdmin(null);
+        }
+      })
+      .finally(() => {
+        if (active) setCheckedSession(true);
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   if (!checkedSession) {

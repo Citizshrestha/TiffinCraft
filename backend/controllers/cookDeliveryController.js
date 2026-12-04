@@ -868,14 +868,18 @@ export const getTodayDeliveries = async (req, res) => {
                     sdl.toggled_by,
                     sdl.reason,
                     sdl.credit_deducted,
-                    sdl.order_id
+                    sdl.order_id,
+                    (SELECT GROUP_CONCAT(CONCAT(oi.quantity, ' × ', COALESCE(m.name, 'Meal')) SEPARATOR ', ')
+                     FROM order_items oi LEFT JOIN meals m ON m.id = oi.meal_id
+                     WHERE oi.order_id = sdl.order_id) AS meal_summary
              FROM subscriptions s
              JOIN users u ON u.id = s.customer_id
              JOIN subscription_plans p ON p.id = s.plan_id
              LEFT JOIN subscription_daily_log sdl
                     ON sdl.subscription_id = s.id AND sdl.delivery_date = ?
              WHERE s.cook_id = ?
-               AND s.status = 'active'
+               AND (s.status IN ('active', 'scheduled')
+                    OR (s.status = 'completed' AND sdl.status IN ('delivered', 'sent')))
                AND s.payment_status = 'verified'
                AND (s.start_date IS NULL OR s.start_date <= ?)
                AND (s.end_date IS NULL OR s.end_date >= ?)
@@ -897,7 +901,8 @@ export const getTodayDeliveries = async (req, res) => {
             toggled_by: row.toggled_by,
             reason: row.reason,
             credit_deducted: !!row.credit_deducted,
-            order_id: row.order_id
+            order_id: row.order_id,
+            meal_summary: row.meal_summary
         }));
 
         // ── Custom meal swaps for this date ───────────────────────────────────
@@ -930,13 +935,14 @@ export const getTodayDeliveries = async (req, res) => {
                     note: swap.note,
                     // Drives the "Cook this instead" vs "Decide before cutoff"
                     // treatment on the card without the app re-deriving it.
-                    is_confirmed: swap.status === "accepted"
+                    is_confirmed: swap.status === "accepted",
+                    can_respond: swap.status === 'pending' && !isDateLocked(target, cutoffHour)
                 }
                 : null;
         });
 
         const cookingCount = deliveries.filter(
-            d => d.status === DAY_STATUS.SCHEDULED || d.status === DAY_STATUS.DELIVERED
+            d => d.status === DAY_STATUS.SCHEDULED
         ).length;
 
         const [closureRows] = await db.promise().query(

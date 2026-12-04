@@ -91,14 +91,25 @@ public class ImageUploadHelper {
                 return new File(uri.getPath());
             }
 
-            // For content:// URIs
-            String fileName = getFileName(context, uri);
-            if (fileName == null) {
-                fileName = "temp_upload_" + System.currentTimeMillis();
+            // For content:// URIs — sanitize DISPLAY_NAME to prevent cache-dir path traversal
+            String rawName = getFileName(context, uri);
+            String safeName = null;
+            if (rawName != null) {
+                safeName = new File(rawName).getName().replaceAll("[^a-zA-Z0-9._-]", "_");
+                if (safeName.equals(".") || safeName.equals("..") || safeName.isEmpty()) {
+                    safeName = null;
+                }
+            }
+            if (safeName == null) {
+                safeName = "temp_upload_" + System.currentTimeMillis();
             }
 
-            // Create temp file in cache directory
-            File tempFile = new File(context.getCacheDir(), fileName);
+            // Create temp file strictly inside cache directory
+            File cacheDir = context.getCacheDir();
+            File tempFile = new File(cacheDir, safeName);
+            if (!tempFile.getCanonicalPath().startsWith(cacheDir.getCanonicalPath() + File.separator)) {
+                return null;
+            }
 
             // Copy content to temp file
             InputStream inputStream = context.getContentResolver().openInputStream(uri);

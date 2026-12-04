@@ -517,7 +517,7 @@ public class RegisterActivity extends AppCompatActivity {
             .addOnCompleteListener(task -> {
                 if (task.isSuccessful() && task.getResult() != null) {
                     String token = task.getResult();
-                    Log.d(TAG, "🔥 FCM token fetched: " + token);
+                    Log.d(TAG, "FCM token fetched");
                     com.tiffincraft.app.utils.SocketManager socketManager =
                         com.tiffincraft.app.utils.SocketManager.getInstance(this);
                     socketManager.setFcmToken(token);

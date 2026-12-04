@@ -1,6 +1,27 @@
 import db from "../config/db.js";
 import { createNotification, notifyNewOrder, notifyOrderStatusUpdate, notifyOrderCancelled, notifyOrderCancelledToCustomer } from '../utils/notificationHelper.js';
 import { applyDeliveryCommission } from "./commissionController.js";
+import { isOwnedCloudinaryAsset } from "../services/uploadService.js";
+
+const MAX_ORDER_ITEM_QTY = 100;
+
+/**
+ * True only when money is actually confirmed — either verified manually by the
+ * cook ('verified') or backed by a server-confirmed eSewa payment ('paid' +
+ * a SUCCESS row in `payments`). An unverified manual screenshot sets
+ * payment_status = 'paid' for UI compatibility while awaiting verification, and
+ * must NOT qualify as confirmed payment for delivery or refunds.
+ */
+export async function hasConfirmedOrderPayment(executor, order) {
+    if (!order) return false;
+    if (order.payment_status === "verified") return true;
+    if (order.payment_status !== "paid") return false;
+    const [[row]] = await executor.query(
+        "SELECT id FROM payments WHERE order_id = ? AND status = 'SUCCESS' LIMIT 1",
+        [order.id]
+    );
+    return Boolean(row);
+}
 
 export const placeOrder = async (req, res) => {
     const connection = await db.promise().getConnection();
@@ -19,14 +40,21 @@ export const placeOrder = async (req, res) => {
             special_instructions
         } = req.body;
 
-        if (!cook_id || !meal_id || !quantity || !delivery_address) {
+        if (!cook_id || !meal_id || quantity === undefined || quantity === null || !delivery_address) {
             return res.status(400).json({
                 success: false,
                 message: "cook_id, meal_id, quantity and delivery_address are required."
             });
         }
 
-        // Validate payment_method
+        const qty = Number(quantity);
+        if (!Number.isInteger(qty) || qty < 1 || qty > MAX_ORDER_ITEM_QTY) {
+            return res.status(400).json({
+                success: false,
+                message: `quantity must be a whole number between 1 and ${MAX_ORDER_ITEM_QTY}.`
+            });
+        }
+
         const validPaymentMethods = ['cod', 'online'];
         const selectedPaymentMethod = payment_method || 'cod';
         if (!validPaymentMethods.includes(selectedPaymentMethod)) {
@@ -37,7 +65,11 @@ export const placeOrder = async (req, res) => {
         }
 
         const [meals] = await connection.query(
-            "SELECT * FROM meals WHERE id = ? AND is_available = TRUE",
+            `SELECT m.*
+             FROM meals m
+             JOIN users u ON u.id = m.cook_id
+             JOIN cook_profiles cp ON cp.user_id = m.cook_id
+             WHERE m.id = ? AND m.is_available = TRUE AND u.is_active = TRUE AND cp.is_approved = TRUE`,
             [meal_id]
         );
 
@@ -49,12 +81,30 @@ export const placeOrder = async (req, res) => {
         }
 
         const meal = meals[0];
-        const total_amount = meal.price * quantity;
+        if (Number(meal.cook_id) !== Number(cook_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Selected meal does not belong to the specified cook."
+            });
+        }
+        if (Number(meal.cook_id) === Number(customerId)) {
+            return res.status(400).json({
+                success: false,
+                message: "You cannot place an order with your own kitchen."
+            });
+        }
+
+        const total_amount = Number((Number(meal.price) * qty).toFixed(2));
+        if (!Number.isFinite(total_amount) || total_amount <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid meal price."
+            });
+        }
 
         await connection.beginTransaction();
 
-        // Set initial payment_status based on payment_method
-        const initialPaymentStatus = selectedPaymentMethod === 'cod' ? 'pending' : 'pending';
+        const initialPaymentStatus = 'pending';
 
         const [result] = await connection.query(
             `INSERT INTO orders
@@ -64,9 +114,9 @@ export const placeOrder = async (req, res) => {
              VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
             [
                 customerId,
-                cook_id,
+                meal.cook_id,
                 total_amount,
-                delivery_address,
+                String(delivery_address).trim(),
                 delivery_latitude || null,
                 delivery_longitude || null,
                 selectedPaymentMethod,
@@ -80,22 +130,20 @@ export const placeOrder = async (req, res) => {
         await connection.query(
             `INSERT INTO order_items (order_id, meal_id, quantity, price_at_time)
              VALUES (?, ?, ?, ?)`,
-            [orderId, meal_id, quantity, meal.price]
+            [orderId, meal_id, qty, meal.price]
         );
 
         await connection.commit();
 
-        // Get customer name for notification
         const [customer] = await connection.query(
             'SELECT full_name FROM users WHERE id = ?',
             [customerId]
         );
 
-        // In-app + FCM to this cook only (meal-specific message)
         const customerName = customer[0]?.full_name || "A customer";
-        const mealSummary = `${quantity}x ${meal.name}`;
+        const mealSummary = `${qty}x ${meal.name}`;
         await createNotification(
-            cook_id,
+            meal.cook_id,
             "New Order Received! 🎉",
             `${customerName} ordered ${mealSummary} — ₹${Number(total_amount).toFixed(0)}`,
             "new_order",
@@ -112,16 +160,15 @@ export const placeOrder = async (req, res) => {
             }
         );
 
-        // Emit Socket.IO event to this cook's room only
         const io = req.app.get("io");
         if (io) {
-            io.to(`cook_${cook_id}`).emit("newOrder", {
+            io.to(`cook_${meal.cook_id}`).emit("newOrder", {
                 orderId,
                 customerId,
                 customerName,
                 mealName: meal.name,
                 mealSummary,
-                quantity,
+                quantity: qty,
                 total_amount,
                 delivery_address,
                 payment_method: selectedPaymentMethod
@@ -140,8 +187,7 @@ export const placeOrder = async (req, res) => {
         console.error("placeOrder error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     } finally {
         connection.release();
@@ -484,13 +530,15 @@ export const updateOrderStatus = async (req, res) => {
         }
 
         // SECURITY CHECK: For online payment orders, block "delivered" status
-        // until payment has been verified by the cook
-        if (status === 'delivered' && order.payment_method === 'online'
-                && !['paid', 'verified'].includes(order.payment_status)) {
-            return res.status(403).json({
-                success: false,
-                message: "Payment not verified yet — verify the customer's payment proof before marking this order delivered."
-            });
+        // until payment has been confirmed via eSewa or verified by the cook.
+        if (status === 'delivered' && order.payment_method === 'online') {
+            const confirmed = await hasConfirmedOrderPayment(db.promise(), order);
+            if (!confirmed) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Payment not verified yet — verify the customer's payment proof before marking this order delivered."
+                });
+            }
         }
 
         const [updated] = await db.promise().query(
@@ -587,13 +635,21 @@ export const cancelOrder = async (req, res) => {
             });
         }
 
-        // Determine refund status
-        const refundStatus = ['paid', 'verified'].includes(order.payment_status) ? 'pending' : 'not_applicable';
+        // Determine refund status only for genuinely confirmed payments
+        const paymentConfirmed = await hasConfirmedOrderPayment(db.promise(), order);
+        const refundStatus = paymentConfirmed ? 'pending' : 'not_applicable';
 
-        await db.promise().query(
-            `UPDATE orders SET status = 'cancelled', cancelled_by = 'customer', cancellation_reason = ?, refund_status = ?, updated_at = NOW() WHERE id = ?`,
-            [reason || null, refundStatus, orderId]
+        const [cancelUpdated] = await db.promise().query(
+            `UPDATE orders SET status = 'cancelled', cancelled_by = 'customer', cancellation_reason = ?, refund_status = ?, updated_at = NOW()
+             WHERE id = ? AND customer_id = ? AND status = 'pending'`,
+            [reason || null, refundStatus, orderId, customerId]
         );
+        if (cancelUpdated.affectedRows === 0) {
+            return res.status(409).json({
+                success: false,
+                message: "Order status changed and can no longer be cancelled."
+            });
+        }
 
         // Get customer name for notification
         const [customer] = await db.promise().query(
@@ -671,13 +727,21 @@ export const cookCancelOrder = async (req, res) => {
             });
         }
 
-        // Determine refund status
-        const refundStatus = ['paid', 'verified'].includes(order.payment_status) ? 'pending' : 'not_applicable';
+        // Determine refund status only for genuinely confirmed payments
+        const paymentConfirmed = await hasConfirmedOrderPayment(db.promise(), order);
+        const refundStatus = paymentConfirmed ? 'pending' : 'not_applicable';
 
-        await db.promise().query(
-            `UPDATE orders SET status = 'cancelled', cancelled_by = 'cook', cancellation_reason = ?, refund_status = ?, updated_at = NOW() WHERE id = ?`,
-            [reason, refundStatus, orderId]
+        const [cookCancelUpdated] = await db.promise().query(
+            `UPDATE orders SET status = 'cancelled', cancelled_by = 'cook', cancellation_reason = ?, refund_status = ?, updated_at = NOW()
+             WHERE id = ? AND cook_id = ? AND status IN ('pending', 'confirmed', 'preparing')`,
+            [reason, refundStatus, orderId, cookId]
         );
+        if (cookCancelUpdated.affectedRows === 0) {
+            return res.status(409).json({
+                success: false,
+                message: "Order status changed and can no longer be cancelled."
+            });
+        }
 
         // Get cook name for notification
         const [cook] = await db.promise().query(
@@ -787,6 +851,39 @@ export const uploadPaymentScreenshot = async (req, res) => {
             return res.status(400).json({
                 success: false,
                 message: "This order is not using online payment method"
+            });
+        }
+
+        if (['cancelled', 'delivered', 'completed'].includes(order.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot upload payment proof for a "${order.status}" order.`
+            });
+        }
+
+        if (['verified', 'refunded'].includes(order.payment_status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Order payment is already "${order.payment_status}".`
+            });
+        }
+
+        const alreadyEsewaConfirmed = await hasConfirmedOrderPayment(db.promise(), order);
+        if (alreadyEsewaConfirmed) {
+            return res.status(400).json({
+                success: false,
+                message: "This order has already been paid and confirmed."
+            });
+        }
+
+        const allowedPrefixes = [
+            `tiffincraft/documents/${customerId}/order_payment/${order.id}`,
+            `tiffincraft/documents/${customerId}/order_payment`
+        ];
+        if (!isOwnedCloudinaryAsset(payment_screenshot_url, allowedPrefixes)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid payment screenshot URL. Please upload your screenshot through the app."
             });
         }
 

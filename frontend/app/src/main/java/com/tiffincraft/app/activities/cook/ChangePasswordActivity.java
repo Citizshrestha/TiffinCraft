@@ -80,6 +80,10 @@ public class ChangePasswordActivity extends AppCompatActivity {
                                    @NonNull Response<ChangePasswordResponse> response) {
                 setLoading(false);
                 if (response.isSuccessful() && response.body() != null && response.body().isSuccess()) {
+                    String refreshedToken = response.body().getToken();
+                    if (refreshedToken != null && !refreshedToken.isEmpty()) {
+                        RetrofitClient.saveAuthToken(ChangePasswordActivity.this, refreshedToken);
+                    }
                     Toast.makeText(ChangePasswordActivity.this, "Password changed successfully", Toast.LENGTH_SHORT).show();
                     finish();
                 } else {

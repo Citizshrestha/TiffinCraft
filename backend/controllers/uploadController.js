@@ -1,10 +1,14 @@
-import { uploadToCloudinary, deleteFromCloudinary, extractPublicId, sanitizeFolderName } from '../services/uploadService.js';
+import fs from 'fs';
+import {
+  uploadToCloudinary,
+  safeDeleteCloudinaryUrl,
+  sanitizeFolderName
+} from '../services/uploadService.js';
 import db from '../config/db.js';
 
 /**
  * POST /api/upload/meal-image
  * Generic meal image upload — uses the authenticated user's ID as the cook folder.
- * For the meal-specific route (PUT /api/meals/:mealId/image) use mealController instead.
  */
 export const uploadMealImage = async (req, res) => {
   try {
@@ -36,7 +40,10 @@ export const uploadMealImage = async (req, res) => {
     });
   } catch (error) {
     console.error('uploadMealImage (uploadController) error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to upload image.', error: error.message });
+    if (error.message === 'Invalid file content signature.') {
+      return res.status(400).json({ success: false, message: 'Invalid image file.' });
+    }
+    return res.status(500).json({ success: false, message: 'Failed to upload image.' });
   }
 };
 
@@ -52,22 +59,17 @@ export const uploadProfileImage = async (req, res) => {
 
     const userId = req.user.id;
 
-    // Fetch user to build folder name and delete old image
     const [users] = await db.promise().query(
       'SELECT profile_image, full_name, email FROM users WHERE id = ?',
       [userId]
     );
 
-    // Delete old Cloudinary image if it exists
-    if (users[0]?.profile_image) {
-      const oldPublicId = extractPublicId(users[0].profile_image);
-      if (oldPublicId) {
-        await deleteFromCloudinary(oldPublicId).catch(() => {});
-      }
-    }
-
     const username = sanitizeFolderName(users[0]?.full_name || users[0]?.email || String(userId));
     const folder = `tiffincraft/profiles/${username}`;
+
+    if (users[0]?.profile_image) {
+      await safeDeleteCloudinaryUrl(users[0].profile_image, [folder]).catch(() => {});
+    }
 
     const result = await uploadToCloudinary(req.file.buffer, folder, {
       transformation: [
@@ -79,7 +81,6 @@ export const uploadProfileImage = async (req, res) => {
 
     const imageUrl = result.secure_url;
 
-    // Persist new image URL
     await db.promise().query('UPDATE users SET profile_image = ? WHERE id = ?', [imageUrl, userId]);
 
     return res.status(200).json({
@@ -95,14 +96,17 @@ export const uploadProfileImage = async (req, res) => {
     });
   } catch (error) {
     console.error('uploadProfileImage (uploadController) error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to upload profile image.', error: error.message });
+    if (error.message === 'Invalid file content signature.') {
+      return res.status(400).json({ success: false, message: 'Invalid image file.' });
+    }
+    return res.status(500).json({ success: false, message: 'Failed to upload profile image.' });
   }
 };
 
 /**
  * POST /api/upload/document
- * Upload a cook certificate / document.
- * Stored under tiffincraft/documents/<userId>/
+ * Upload a payment screenshot proof.
+ * Stored under tiffincraft/documents/<userId>/<purpose>/<referenceId>
  */
 export const uploadDocument = async (req, res) => {
   try {
@@ -119,8 +123,9 @@ export const uploadDocument = async (req, res) => {
       return res.status(400).json({ success: false, message: 'A valid reference_id is required.' });
     }
 
-    const allowedPurpose = (role === 'customer' && ['order_payment', 'subscription_payment'].includes(purpose))
-      || (role === 'cook' && purpose === 'commission_payment');
+    const allowedPurpose =
+      (role === 'customer' && ['order_payment', 'subscription_payment'].includes(purpose)) ||
+      (role === 'cook' && purpose === 'commission_payment');
     if (!allowedPurpose) {
       return res.status(403).json({ success: false, message: 'This upload purpose is not allowed for your account.' });
     }
@@ -153,8 +158,11 @@ export const uploadDocument = async (req, res) => {
     const folder = `tiffincraft/documents/${userId}/${purpose}/${referenceId}`;
 
     const result = await uploadToCloudinary(req.file.buffer, folder, {
-      resource_type: 'auto',
-      transformation: undefined, // no image transformation for documents
+      resource_type: 'image',
+      transformation: [
+        { width: 1600, height: 1600, crop: 'limit' },
+        { quality: 'auto:good' },
+      ],
     });
 
     return res.status(200).json({
@@ -168,7 +176,10 @@ export const uploadDocument = async (req, res) => {
     });
   } catch (error) {
     console.error('uploadDocument error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to upload document.', error: error.message });
+    if (error.message === 'Invalid file content signature.') {
+      return res.status(400).json({ success: false, message: 'Invalid image file.' });
+    }
+    return res.status(500).json({ success: false, message: 'Failed to upload document.' });
   }
 };
 
@@ -177,6 +188,7 @@ export const uploadDocument = async (req, res) => {
  * Upload a chat image/video to <role>/<username>/chats/images|videos.
  */
 export const uploadChatMedia = async (req, res) => {
+  const tempPath = req.file?.path;
   try {
     if (!req.file) {
       return res.status(400).json({ success: false, message: 'No media file provided.' });
@@ -199,8 +211,10 @@ export const uploadChatMedia = async (req, res) => {
     const mediaFolder = isVideo ? 'videos' : 'images';
     const folder = `${role}/${username}/chats/${mediaFolder}`;
 
-    const result = await uploadToCloudinary(req.file.buffer, folder, {
-      resource_type: 'auto',
+    const fileInput = tempPath || req.file.buffer;
+    const result = await uploadToCloudinary(fileInput, folder, {
+      allowVideo: isVideo,
+      resource_type: isVideo ? 'video' : 'image',
       transformation: isVideo
         ? undefined
         : [
@@ -224,25 +238,20 @@ export const uploadChatMedia = async (req, res) => {
     });
   } catch (error) {
     console.error('uploadChatMedia error:', error);
+    if (error.message === 'Invalid file content signature.') {
+      return res.status(400).json({ success: false, message: 'Invalid media file.' });
+    }
     return res.status(500).json({
       success: false,
       message: 'Failed to upload chat media.',
-      error: error.message,
     });
+  } finally {
+    if (tempPath) {
+      await fs.promises.unlink(tempPath).catch(() => {});
+    }
   }
 };
 
-/**
- * POST /api/upload/bank-qr
- * Upload a payment QR code (eSewa / Khalti / Bank) for either a cook (their
- * own receiving QR, shown to customers) or the admin (the platform's QR,
- * shown to cooks paying their commission — see commissionController.js).
- * Stored under cook/<cook name>/Bank Details/<Esewa|Khalti|Bank>/ or
- * admin/Platform/Bank Details/<Esewa|Khalti|Bank>/ so QR codes are easy to
- * find in the Cloudinary media library. If the caller already has a QR of
- * this type, the old asset is deleted first so replacing one doesn't leave
- * orphaned files behind.
- */
 const QR_TYPE_LABELS = { esewa: 'Esewa', khalti: 'Khalti', bank: 'Bank' };
 const QR_TYPE_DB_KEYS = { esewa: 'esewa_qr_url', khalti: 'khalti_qr_url', bank: 'bank_qr_url' };
 
@@ -284,22 +293,19 @@ export const uploadBankQr = async (req, res) => {
       existingBankDetailsJson = profiles[0].bank_details;
     }
 
-    // Delete the previous QR of this type, if one exists, so re-uploading doesn't
-    // leave the old image orphaned in Cloudinary.
+    const folder = isAdmin
+      ? `admin/Platform/Bank Details/${QR_TYPE_LABELS[qrType]}`
+      : `cook/${folderName}/Bank Details/${QR_TYPE_LABELS[qrType]}`;
+
     try {
       const existing = existingBankDetailsJson ? JSON.parse(existingBankDetailsJson) : null;
       const oldUrl = existing ? existing[QR_TYPE_DB_KEYS[qrType]] : null;
       if (oldUrl) {
-        const oldPublicId = extractPublicId(oldUrl);
-        if (oldPublicId) await deleteFromCloudinary(oldPublicId).catch(() => {});
+        await safeDeleteCloudinaryUrl(oldUrl, [folder]).catch(() => {});
       }
     } catch (_) {
       // Malformed/legacy bank_details JSON — nothing to clean up, continue.
     }
-
-    const folder = isAdmin
-      ? `admin/Platform/Bank Details/${QR_TYPE_LABELS[qrType]}`
-      : `cook/${folderName}/Bank Details/${QR_TYPE_LABELS[qrType]}`;
 
     const result = await uploadToCloudinary(req.file.buffer, folder, {
       transformation: [
@@ -322,9 +328,11 @@ export const uploadBankQr = async (req, res) => {
     });
   } catch (error) {
     console.error('uploadBankQr error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to upload QR code.', error: error.message });
+    if (error.message === 'Invalid file content signature.') {
+      return res.status(400).json({ success: false, message: 'Invalid QR image file.' });
+    }
+    return res.status(500).json({ success: false, message: 'Failed to upload QR code.' });
   }
 };
 
 export default { uploadMealImage, uploadProfileImage, uploadDocument, uploadChatMedia, uploadBankQr };
-

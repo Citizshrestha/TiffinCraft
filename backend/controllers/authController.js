@@ -1,8 +1,42 @@
+import crypto from "crypto";
 import db from "../config/db.js";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
-import { generateOTP, getOTPExpiry, sendOTPEmail } from "../utils/otpService.js";
-import { uploadToCloudinary, deleteFromCloudinary, extractPublicId, sanitizeFolderName } from "../services/uploadService.js";
+import { generateOTP, getOTPExpiry, sendOTPEmail, escapeHtml } from "../utils/otpService.js";
+import { generateToken } from "../utils/jwt.js";
+import {
+    uploadToCloudinary,
+    safeDeleteCloudinaryUrl,
+    sanitizeFolderName
+} from "../services/uploadService.js";
+
+// Precomputed bcrypt hash used solely to equalize timing when a login targets a non-existent email.
+const DUMMY_PASSWORD_HASH = "$2b$10$CwTycUXWue0Thq9StjUM0uJ8D6K5rF1yO/6v6X9V8H8uM7N0aP1eK";
+
+// Track failed OTP / reset-code guesses per email; invalidate the stored code after MAX_OTP_ATTEMPTS.
+const MAX_OTP_ATTEMPTS = 5;
+const otpAttemptTracker = new Map();
+
+function timingSafeOtpEqual(storedOtp, suppliedOtp) {
+    if (typeof storedOtp !== "string" || typeof suppliedOtp !== "string") return false;
+    const a = Buffer.from(storedOtp.trim(), "utf8");
+    const b = Buffer.from(suppliedOtp.trim(), "utf8");
+    if (a.length === 0 || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+}
+
+async function recordFailedOtpAttempt(normalizedEmail) {
+    const count = (otpAttemptTracker.get(normalizedEmail) || 0) + 1;
+    if (count >= MAX_OTP_ATTEMPTS) {
+        otpAttemptTracker.delete(normalizedEmail);
+        await db.promise().query(
+            "UPDATE users SET otp_code = NULL, otp_expires_at = NULL WHERE email = ?",
+            [normalizedEmail]
+        );
+        return true;
+    }
+    otpAttemptTracker.set(normalizedEmail, count);
+    return false;
+}
 
 export const registerUser = async (req, res) => {
     try {
@@ -16,18 +50,19 @@ export const registerUser = async (req, res) => {
             return res.status(400).json({ message: "Role must be customer or cook." });
         }
 
-        // Normalize email: trim whitespace and convert to lowercase
         const normalizedEmail = email.trim().toLowerCase();
 
         const [existingEmail] = await db.promise().query(
-            "SELECT id FROM users WHERE email = ?", [normalizedEmail]
+            "SELECT id FROM users WHERE email = ?",
+            [normalizedEmail]
         );
         if (existingEmail.length > 0) {
             return res.status(400).json({ message: "Email already registered." });
         }
 
         const [existingPhone] = await db.promise().query(
-            "SELECT id FROM users WHERE phone = ?", [phone]
+            "SELECT id FROM users WHERE phone = ?",
+            [phone]
         );
         if (existingPhone.length > 0) {
             return res.status(400).json({ message: "Phone already registered." });
@@ -36,22 +71,21 @@ export const registerUser = async (req, res) => {
         const password_hash = await bcrypt.hash(password, 10);
         const otp = generateOTP();
         const otpExpiry = getOTPExpiry();
+        otpAttemptTracker.delete(normalizedEmail);
 
         const [result] = await db.promise().query(
             `INSERT INTO users
              (full_name, email, phone, password_hash, role,
               otp_code, otp_expires_at, is_verified, auth_provider)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [full_name, normalizedEmail, phone, password_hash, role,
-             otp, otpExpiry, false, 'local']
+            [full_name, normalizedEmail, phone, password_hash, role, otp, otpExpiry, false, "local"]
         );
 
-        // Every cook needs a cook_profiles row — all cook-side endpoints
-        // (profile, holiday mode, nearby search) join on it and 404 without it.
+        // Every cook needs a cook_profiles row; new kitchens start unapproved until vetted by admin.
         if (role === "cook") {
             await db.promise().query(
                 `INSERT INTO cook_profiles (user_id, kitchen_name, is_approved)
-                 VALUES (?, ?, TRUE)`,
+                 VALUES (?, ?, FALSE)`,
                 [result.insertId, `${full_name}'s Kitchen`]
             );
         }
@@ -59,8 +93,13 @@ export const registerUser = async (req, res) => {
         const emailResult = await sendOTPEmail(normalizedEmail, otp, full_name);
 
         if (!emailResult.success) {
-            // Email failed — mark user as auto-verified so they can still log in
-            // (dev/demo mode fallback when SMTP is not configured)
+            if (process.env.NODE_ENV === "production") {
+                return res.status(500).json({
+                    success: false,
+                    message: "Account created, but verification email could not be sent. Please use Resend OTP."
+                });
+            }
+            // Dev/demo fallback ONLY outside production when SMTP is unconfigured
             await db.promise().query(
                 "UPDATE users SET is_verified = 1, otp_code = NULL, otp_expires_at = NULL WHERE id = ?",
                 [result.insertId]
@@ -80,9 +119,9 @@ export const registerUser = async (req, res) => {
             email: normalizedEmail,
             userId: result.insertId
         });
-
     } catch (error) {
-        return res.status(500).json({ message: "Server error.", error: error.message });
+        console.error("registerUser error:", error);
+        return res.status(500).json({ message: "Server error." });
     }
 };
 
@@ -94,15 +133,15 @@ export const verifyOTP = async (req, res) => {
             return res.status(400).json({ message: "Email and OTP are required." });
         }
 
-        // Normalize email: trim whitespace and convert to lowercase
-        const normalizedEmail = email.trim().toLowerCase();
+        const normalizedEmail = String(email).trim().toLowerCase();
 
         const [users] = await db.promise().query(
-            "SELECT * FROM users WHERE email = ?", [normalizedEmail]
+            "SELECT * FROM users WHERE email = ?",
+            [normalizedEmail]
         );
 
         if (users.length === 0) {
-            return res.status(404).json({ message: "User not found." });
+            return res.status(400).json({ message: "Invalid or expired OTP." });
         }
 
         const user = users[0];
@@ -111,14 +150,20 @@ export const verifyOTP = async (req, res) => {
             return res.status(400).json({ message: "Email already verified." });
         }
 
-        if (user.otp_code !== otp) {
-            return res.status(400).json({ message: "Invalid OTP." });
-        }
-
-        if (new Date() > new Date(user.otp_expires_at)) {
+        if (!user.otp_code || !user.otp_expires_at || new Date() > new Date(user.otp_expires_at)) {
             return res.status(400).json({ message: "OTP has expired. Please request a new one." });
         }
 
+        if (!timingSafeOtpEqual(user.otp_code, String(otp))) {
+            const lockedOut = await recordFailedOtpAttempt(normalizedEmail);
+            return res.status(400).json({
+                message: lockedOut
+                    ? "Too many incorrect attempts. Please request a new OTP."
+                    : "Invalid OTP."
+            });
+        }
+
+        otpAttemptTracker.delete(normalizedEmail);
         await db.promise().query(
             `UPDATE users
              SET is_verified = true, otp_code = NULL, otp_expires_at = NULL
@@ -126,11 +171,7 @@ export const verifyOTP = async (req, res) => {
             [normalizedEmail]
         );
 
-        const token = jwt.sign(
-            { id: user.id, role: user.role },
-            process.env.JWT_SECRET,
-            { expiresIn: "7d" }
-        );
+        const token = generateToken(user.id, user.role, user.password_hash);
 
         return res.status(200).json({
             success: true,
@@ -145,9 +186,9 @@ export const verifyOTP = async (req, res) => {
                 profile_image: user.profile_image
             }
         });
-
     } catch (error) {
-        return res.status(500).json({ message: "Server error.", error: error.message });
+        console.error("verifyOTP error:", error);
+        return res.status(500).json({ message: "Server error." });
     }
 };
 
@@ -159,15 +200,18 @@ export const resendOTP = async (req, res) => {
             return res.status(400).json({ message: "Email is required." });
         }
 
-        // Normalize email: trim whitespace and convert to lowercase
-        const normalizedEmail = email.trim().toLowerCase();
+        const normalizedEmail = String(email).trim().toLowerCase();
 
         const [users] = await db.promise().query(
-            "SELECT * FROM users WHERE email = ?", [normalizedEmail]
+            "SELECT * FROM users WHERE email = ?",
+            [normalizedEmail]
         );
 
         if (users.length === 0) {
-            return res.status(404).json({ message: "User not found." });
+            // Avoid account enumeration
+            return res.status(200).json({
+                message: "If an unverified account exists for that email, a new OTP has been sent."
+            });
         }
 
         const user = users[0];
@@ -178,6 +222,7 @@ export const resendOTP = async (req, res) => {
 
         const otp = generateOTP();
         const otpExpiry = getOTPExpiry();
+        otpAttemptTracker.delete(normalizedEmail);
 
         await db.promise().query(
             "UPDATE users SET otp_code = ?, otp_expires_at = ? WHERE email = ?",
@@ -193,9 +238,9 @@ export const resendOTP = async (req, res) => {
         return res.status(200).json({
             message: "New OTP sent to your email."
         });
-
     } catch (error) {
-        return res.status(500).json({ message: "Server error.", error: error.message });
+        console.error("resendOTP error:", error);
+        return res.status(500).json({ message: "Server error." });
     }
 };
 
@@ -207,42 +252,50 @@ export const loginUser = async (req, res) => {
             return res.status(400).json({ message: "Email and password are required." });
         }
 
-        // Normalize email: trim whitespace and convert to lowercase
-        const normalizedEmail = email.trim().toLowerCase();
+        const normalizedEmail = String(email).trim().toLowerCase();
 
         const [users] = await db.promise().query(
-            "SELECT * FROM users WHERE email = ?", [normalizedEmail]
+            "SELECT * FROM users WHERE email = ?",
+            [normalizedEmail]
         );
 
         if (users.length === 0) {
-            return res.status(404).json({ message: "User not found." });
+            await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+            return res.status(401).json({ message: "Invalid email or password." });
         }
 
         const user = users[0];
+
+        if (user.password_hash === "OAUTH_NO_PASSWORD" || !user.password_hash) {
+            await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+            return res.status(401).json({ message: "Invalid email or password." });
+        }
+
+        const isMatch = await bcrypt.compare(password, user.password_hash);
+        if (!isMatch) {
+            return res.status(401).json({ message: "Invalid email or password." });
+        }
 
         if (!user.is_active) {
             return res.status(403).json({ message: "Account deactivated." });
         }
 
-        // If user is not verified, auto-verify them and let them log in
-        // (handles dev/demo mode where OTP email may not have been received)
         if (!user.is_verified) {
+            if (process.env.NODE_ENV === "production") {
+                return res.status(403).json({
+                    message: "Please verify your email address before logging in.",
+                    needsVerification: true,
+                    email: user.email
+                });
+            }
+            // Non-production dev convenience only AFTER password verification succeeds
             await db.promise().query(
                 "UPDATE users SET is_verified = 1 WHERE id = ?",
                 [user.id]
             );
         }
 
-        const isMatch = await bcrypt.compare(password, user.password_hash);
-        if (!isMatch) {
-            return res.status(401).json({ message: "Invalid password." });
-        }
-
-        const token = jwt.sign(
-            { id: user.id, role: user.role },
-            process.env.JWT_SECRET,
-            { expiresIn: "7d" }
-        );
+        const token = generateToken(user.id, user.role, user.password_hash);
 
         return res.status(200).json({
             success: true,
@@ -257,9 +310,9 @@ export const loginUser = async (req, res) => {
                 profile_image: user.profile_image
             }
         });
-
     } catch (error) {
-        return res.status(500).json({ message: "Server error.", error: error.message });
+        console.error("loginUser error:", error);
+        return res.status(500).json({ message: "Server error." });
     }
 };
 
@@ -274,13 +327,13 @@ export const getCurrentUser = async (req, res) => {
             return res.status(404).json({ message: "User not found." });
         }
 
-        return res.status(200).json({ 
+        return res.status(200).json({
             success: true,
-            user: users[0] 
+            user: users[0]
         });
-
     } catch (error) {
-        return res.status(500).json({ message: "Server error.", error: error.message });
+        console.error("getCurrentUser error:", error);
+        return res.status(500).json({ message: "Server error." });
     }
 };
 
@@ -292,25 +345,31 @@ export const forgotPassword = async (req, res) => {
             return res.status(400).json({ message: "Email is required." });
         }
 
-        // Normalize email: trim whitespace and convert to lowercase
-        const normalizedEmail = email.trim().toLowerCase();
+        const normalizedEmail = String(email).trim().toLowerCase();
+        const genericResponse = {
+            success: true,
+            message: "If that email is registered, a reset code has been sent."
+        };
 
         const [users] = await db.promise().query(
-            "SELECT id, full_name, is_verified FROM users WHERE email = ?", [normalizedEmail]
+            "SELECT id, full_name, role, is_verified FROM users WHERE email = ?",
+            [normalizedEmail]
         );
 
         if (users.length === 0) {
-            // Deliberately indistinguishable from the success case so this endpoint
-            // can't be used to enumerate which emails have accounts.
-            return res.status(200).json({
-                success: true,
-                message: "If that email is registered, a reset code has been sent."
-            });
+            return res.status(200).json(genericResponse);
         }
 
         const user = users[0];
+        // Admin accounts cannot be reset via public 6-digit email OTP
+        if (user.role === "admin") {
+            console.warn(`⚠️  Blocked public OTP password-reset request for admin account: ${normalizedEmail}`);
+            return res.status(200).json(genericResponse);
+        }
+
         const resetToken = generateOTP();
         const resetExpiry = getOTPExpiry();
+        otpAttemptTracker.delete(normalizedEmail);
 
         await db.promise().query(
             "UPDATE users SET otp_code = ?, otp_expires_at = ? WHERE email = ?",
@@ -318,6 +377,8 @@ export const forgotPassword = async (req, res) => {
         );
 
         const { sendEmail } = await import("../utils/emailService.js");
+        const safeName = escapeHtml(user.full_name || "there");
+        const safeToken = escapeHtml(resetToken);
 
         const mailOptions = {
             from: `"${process.env.SMTP_FROM_NAME}" <${process.env.SMTP_FROM_EMAIL}>`,
@@ -334,7 +395,7 @@ export const forgotPassword = async (req, res) => {
                     </p>
                 </div>
                 <p style="color: #333; font-size: 16px;">
-                    Hi <strong>${user.full_name}</strong>,
+                    Hi <strong>${safeName}</strong>,
                 </p>
                 <p style="color: #555; font-size: 15px; line-height: 1.6;">
                     We received a request to reset your password. Use the code below:
@@ -345,7 +406,7 @@ export const forgotPassword = async (req, res) => {
                                 padding: 20px 40px;">
                         <span style="font-size: 36px; font-weight: bold;
                                      letter-spacing: 12px; color: #2E7D32;">
-                            ${resetToken}
+                            ${safeToken}
                         </span>
                     </div>
                 </div>
@@ -372,13 +433,10 @@ export const forgotPassword = async (req, res) => {
             });
         }
 
-        return res.status(200).json({
-            success: true,
-            message: "Password reset code sent to your email."
-        });
-
+        return res.status(200).json(genericResponse);
     } catch (error) {
-        return res.status(500).json({ message: "Server error.", error: error.message });
+        console.error("forgotPassword error:", error);
+        return res.status(500).json({ message: "Server error." });
     }
 };
 
@@ -390,42 +448,51 @@ export const resetPassword = async (req, res) => {
             return res.status(400).json({ message: "Email, OTP, and new password are required." });
         }
 
-        if (newPassword.length < 6) {
+        if (typeof newPassword !== "string" || newPassword.length < 6) {
             return res.status(400).json({ message: "Password must be at least 6 characters." });
         }
 
-        // Normalize email: trim whitespace and convert to lowercase
-        const normalizedEmail = email.trim().toLowerCase();
+        const normalizedEmail = String(email).trim().toLowerCase();
 
         const [users] = await db.promise().query(
-            "SELECT * FROM users WHERE email = ?", [normalizedEmail]
+            "SELECT * FROM users WHERE email = ?",
+            [normalizedEmail]
         );
 
         if (users.length === 0) {
-            return res.status(404).json({ message: "User not found." });
+            return res.status(400).json({ message: "Invalid or expired reset code." });
         }
 
         const user = users[0];
-
-        if (user.otp_code !== otp) {
-            return res.status(400).json({ message: "Invalid reset code." });
+        if (user.role === "admin") {
+            return res.status(403).json({ message: "Admin passwords cannot be reset via OTP." });
         }
 
-        if (new Date() > new Date(user.otp_expires_at)) {
+        if (!user.otp_code || !user.otp_expires_at || new Date() > new Date(user.otp_expires_at)) {
             return res.status(400).json({ message: "Reset code has expired. Please request a new one." });
         }
 
+        if (!timingSafeOtpEqual(user.otp_code, String(otp))) {
+            const lockedOut = await recordFailedOtpAttempt(normalizedEmail);
+            return res.status(400).json({
+                message: lockedOut
+                    ? "Too many incorrect attempts. Please request a new reset code."
+                    : "Invalid reset code."
+            });
+        }
+
+        otpAttemptTracker.delete(normalizedEmail);
         const password_hash = await bcrypt.hash(newPassword, 10);
 
         await db.promise().query(
-            "UPDATE users SET password_hash = ?, otp_code = NULL, otp_expires_at = NULL WHERE email = ?",
-            [password_hash, normalizedEmail]
+            "UPDATE users SET password_hash = ?, otp_code = NULL, otp_expires_at = NULL WHERE id = ?",
+            [password_hash, user.id]
         );
 
         return res.status(200).json({ message: "Password reset successfully. You can now login." });
-
     } catch (error) {
-        return res.status(500).json({ message: "Server error.", error: error.message });
+        console.error("resetPassword error:", error);
+        return res.status(500).json({ message: "Server error." });
     }
 };
 
@@ -445,7 +512,7 @@ export const changePassword = async (req, res) => {
             });
         }
 
-        if (newPassword.length < 6) {
+        if (typeof newPassword !== "string" || newPassword.length < 6) {
             return res.status(400).json({
                 success: false,
                 message: "New password must be at least 6 characters."
@@ -453,7 +520,8 @@ export const changePassword = async (req, res) => {
         }
 
         const [users] = await db.promise().query(
-            "SELECT * FROM users WHERE id = ?", [userId]
+            "SELECT * FROM users WHERE id = ?",
+            [userId]
         );
 
         if (users.length === 0) {
@@ -473,10 +541,15 @@ export const changePassword = async (req, res) => {
             [password_hash, userId]
         );
 
-        return res.status(200).json({ success: true, message: "Password changed successfully." });
-
+        const token = generateToken(userId, user.role, password_hash);
+        return res.status(200).json({
+            success: true,
+            message: "Password changed successfully.",
+            token
+        });
     } catch (error) {
-        return res.status(500).json({ success: false, message: "Server error.", error: error.message });
+        console.error("changePassword error:", error);
+        return res.status(500).json({ success: false, message: "Server error." });
     }
 };
 
@@ -499,7 +572,6 @@ export const getCustomerProfile = async (req, res) => {
             });
         }
 
-        // Get order statistics
         const [orderStats] = await db.promise().query(
             `SELECT 
                 COUNT(*) as total_orders,
@@ -517,15 +589,13 @@ export const getCustomerProfile = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            profile: profile
+            profile
         });
-
     } catch (error) {
         console.error("getCustomerProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -536,13 +606,12 @@ export const updateCustomerProfile = async (req, res) => {
         const userId = req.user.id;
         const { full_name, phone, address } = req.body;
 
-        // Verify user is a customer
         const [users] = await db.promise().query(
             "SELECT role FROM users WHERE id = ?",
             [userId]
         );
 
-        if (users.length === 0 || users[0].role !== 'customer') {
+        if (users.length === 0 || users[0].role !== "customer") {
             return res.status(403).json({
                 success: false,
                 message: "Access denied. Customer account required."
@@ -556,9 +625,8 @@ export const updateCustomerProfile = async (req, res) => {
             updates.push("full_name = ?");
             values.push(full_name);
         }
-        
+
         if (phone !== undefined) {
-            // Check if phone is already used by another user
             const [existingPhone] = await db.promise().query(
                 "SELECT id FROM users WHERE phone = ? AND id != ?",
                 [phone, userId]
@@ -574,7 +642,7 @@ export const updateCustomerProfile = async (req, res) => {
             updates.push("phone = ?");
             values.push(phone);
         }
-        
+
         if (address !== undefined) {
             updates.push("address = ?");
             values.push(address);
@@ -598,13 +666,11 @@ export const updateCustomerProfile = async (req, res) => {
             success: true,
             message: "Profile updated successfully."
         });
-
     } catch (error) {
         console.error("updateCustomerProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -621,57 +687,47 @@ export const uploadCustomerProfileImage = async (req, res) => {
             });
         }
 
-        // Fetch current user to get name and existing image
         const [users] = await db.promise().query(
             "SELECT profile_image, full_name, email FROM users WHERE id = ?",
             [userId]
         );
 
-        // Delete old Cloudinary image if it exists
-        if (users[0]?.profile_image) {
-            const oldPublicId = extractPublicId(users[0].profile_image);
-            if (oldPublicId) {
-                await deleteFromCloudinary(oldPublicId).catch(() => {});
-            }
-        }
-
-        // Build folder: tiffincraft/profiles/<username>/
         const username = sanitizeFolderName(users[0]?.full_name || users[0]?.email || String(userId));
         const folder = `tiffincraft/profiles/${username}`;
 
-        // Upload to Cloudinary
+        if (users[0]?.profile_image) {
+            await safeDeleteCloudinaryUrl(users[0].profile_image, [folder]).catch(() => {});
+        }
+
         const result = await uploadToCloudinary(req.file.buffer, folder, {
             transformation: [
-                { width: 400, height: 400, crop: 'fill', gravity: 'face' },
-                { quality: 'auto:good' },
-                { fetch_format: 'auto' },
-            ],
+                { width: 400, height: 400, crop: "fill", gravity: "face" },
+                { quality: "auto:good" },
+                { fetch_format: "auto" }
+            ]
         });
 
         const imageUrl = result.secure_url;
 
-        // Update user profile image
         await db.promise().query(
             "UPDATE users SET profile_image = ? WHERE id = ?",
             [imageUrl, userId]
         );
 
-        // Shape must match the Android UploadResponse model ({ data: { url } });
-        // returning image_url at the top level made getData() null and crashed
-        // the app with a NullPointerException on getData().getUrl().
         return res.status(200).json({
             success: true,
             message: "Profile image uploaded successfully.",
             image_url: imageUrl,
             data: { url: imageUrl }
         });
-
     } catch (error) {
         console.error("uploadCustomerProfileImage error:", error);
+        if (error.message === "Invalid file content signature.") {
+            return res.status(400).json({ success: false, message: "Invalid image file." });
+        }
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -716,8 +772,7 @@ export const getUserProfile = async (req, res) => {
         console.error("getUserProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
@@ -728,7 +783,6 @@ export const updateUserProfile = async (req, res) => {
         const userId = req.user.id;
         const { full_name, phone, address, latitude, longitude } = req.body;
 
-        // Build dynamic update query
         const updates = [];
         const values = [];
 
@@ -738,7 +792,6 @@ export const updateUserProfile = async (req, res) => {
         }
 
         if (phone !== undefined) {
-            // Check if phone is already used by another user
             const [existingPhone] = await db.promise().query(
                 "SELECT id FROM users WHERE phone = ? AND id != ?",
                 [phone, userId]
@@ -761,13 +814,21 @@ export const updateUserProfile = async (req, res) => {
         }
 
         if (latitude !== undefined) {
+            const latNum = parseFloat(latitude);
+            if (Number.isNaN(latNum) || latNum < -90 || latNum > 90) {
+                return res.status(400).json({ success: false, message: "latitude must be a number in [-90,90]." });
+            }
             updates.push("latitude = ?");
-            values.push(latitude);
+            values.push(latNum);
         }
 
         if (longitude !== undefined) {
+            const lngNum = parseFloat(longitude);
+            if (Number.isNaN(lngNum) || lngNum < -180 || lngNum > 180) {
+                return res.status(400).json({ success: false, message: "longitude must be a number in [-180,180]." });
+            }
             updates.push("longitude = ?");
-            values.push(longitude);
+            values.push(lngNum);
         }
 
         if (updates.length === 0) {
@@ -784,7 +845,6 @@ export const updateUserProfile = async (req, res) => {
             values
         );
 
-        // Get updated user data
         const [updatedUsers] = await db.promise().query(
             `SELECT id, full_name, email, phone, role, profile_image, address, latitude, longitude
              FROM users 
@@ -813,8 +873,7 @@ export const updateUserProfile = async (req, res) => {
         console.error("updateUserProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
@@ -828,10 +887,10 @@ export const updateFcmToken = async (req, res) => {
         const userId = req.user.id;
         const { fcm_token } = req.body;
 
-        if (!fcm_token || typeof fcm_token !== 'string' || fcm_token.trim().length === 0) {
+        if (!fcm_token || typeof fcm_token !== "string" || fcm_token.trim().length === 0 || fcm_token.length > 4096) {
             return res.status(400).json({
                 success: false,
-                message: "fcm_token is required"
+                message: "A valid fcm_token is required"
             });
         }
 
@@ -848,8 +907,7 @@ export const updateFcmToken = async (req, res) => {
         console.error("updateFcmToken error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
@@ -874,8 +932,7 @@ export const logoutUser = async (req, res) => {
         console.error("logoutUser error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
@@ -883,13 +940,6 @@ export const logoutUser = async (req, res) => {
 /**
  * DELETE /api/auth/account
  * Self-service account deletion. Requires current password for confirmation.
- * Handles any role (customer, cook, admin). Uses a TRANSACTION so that if
- * anything fails the user is not left in a half-deleted state.
- *
- * IMPORTANT: The DB uses ON DELETE CASCADE on all foreign keys referencing
- * users(id) — cook_profiles, orders, order_items, reviews, notifications,
- * cart, favorites, conversations, messages, etc. are all deleted automatically
- * when the user row is removed. There is NO per-table cleanup needed here.
  */
 export const deleteOwnAccount = async (req, res) => {
     const connection = await db.promise().getConnection();
@@ -904,7 +954,6 @@ export const deleteOwnAccount = async (req, res) => {
             });
         }
 
-        // Fetch user to verify password
         const [users] = await connection.query(
             "SELECT id, password_hash, full_name, email, role FROM users WHERE id = ?",
             [userId]
@@ -915,8 +964,13 @@ export const deleteOwnAccount = async (req, res) => {
         }
 
         const user = users[0];
+        if (user.role === "admin") {
+            return res.status(403).json({
+                success: false,
+                message: "Admin accounts cannot be self-deleted."
+            });
+        }
 
-        // Verify password
         const isMatch = await bcrypt.compare(password, user.password_hash);
         if (!isMatch) {
             return res.status(401).json({ success: false, message: "Password is incorrect." });
@@ -924,12 +978,62 @@ export const deleteOwnAccount = async (req, res) => {
 
         await connection.beginTransaction();
 
-        // Log deleted user info for audit before deletion
+        if (user.role === "cook") {
+            const [[activeOrders]] = await connection.query(
+                `SELECT COUNT(*) AS cnt FROM orders
+                 WHERE cook_id = ? AND status IN ('pending', 'confirmed', 'accepted', 'preparing', 'ready')`,
+                [userId]
+            );
+            if (Number(activeOrders?.cnt || 0) > 0) {
+                await connection.rollback();
+                return res.status(409).json({
+                    success: false,
+                    message: "Cannot delete account while you have active undelivered orders."
+                });
+            }
+
+            const [[activeSubs]] = await connection.query(
+                `SELECT COUNT(*) AS cnt FROM subscriptions
+                 WHERE cook_id = ? AND status IN ('pending_verification', 'verified', 'scheduled', 'active', 'paused')`,
+                [userId]
+            );
+            if (Number(activeSubs?.cnt || 0) > 0) {
+                await connection.rollback();
+                return res.status(409).json({
+                    success: false,
+                    message: "Cannot delete account while you have active or scheduled customer subscriptions."
+                });
+            }
+
+            const [[unsettled]] = await connection.query(
+                `SELECT COUNT(*) AS cnt FROM commission_settlements
+                 WHERE cook_id = ? AND status IN ('pending', 'submitted', 'rejected') AND amount_due > COALESCE(amount_paid, 0)`,
+                [userId]
+            );
+            if (Number(unsettled?.cnt || 0) > 0) {
+                await connection.rollback();
+                return res.status(409).json({
+                    success: false,
+                    message: "Cannot delete account while you have unpaid platform commission."
+                });
+            }
+        } else if (user.role === "customer") {
+            const [[activeOrders]] = await connection.query(
+                `SELECT COUNT(*) AS cnt FROM orders
+                 WHERE customer_id = ? AND status IN ('confirmed', 'accepted', 'preparing', 'ready')`,
+                [userId]
+            );
+            if (Number(activeOrders?.cnt || 0) > 0) {
+                await connection.rollback();
+                return res.status(409).json({
+                    success: false,
+                    message: "Cannot delete account while an order is being prepared for you."
+                });
+            }
+        }
+
         console.log(`🔴 User ${user.id} (${user.email}, ${user.role}) requested account deletion.`);
-
-        // Delete the user — ON DELETE CASCADE handles all related tables
         await connection.query("DELETE FROM users WHERE id = ?", [userId]);
-
         await connection.commit();
 
         console.log(`✅ User ${user.id} (${user.email}) account permanently deleted.`);
@@ -938,12 +1042,10 @@ export const deleteOwnAccount = async (req, res) => {
             success: true,
             message: "Your account has been permanently deleted. We're sorry to see you go."
         });
-
     } catch (error) {
         await connection.rollback();
         console.error("deleteOwnAccount error:", error);
 
-        // If CASCADE fails on FK constraint, give a helpful message instead of a raw stack trace
         if (error.code === "ER_ROW_IS_REFERENCED_2" || error.code === "ER_ROW_IS_REFERENCED") {
             return res.status(409).json({
                 success: false,
@@ -953,8 +1055,7 @@ export const deleteOwnAccount = async (req, res) => {
 
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     } finally {
         connection.release();
@@ -973,31 +1074,24 @@ export const updateProfileImage = async (req, res) => {
             });
         }
 
-        // Fetch current user to get name and existing image
         const [users] = await db.promise().query(
             "SELECT profile_image, full_name, email FROM users WHERE id = ?",
             [userId]
         );
 
-        // Delete old Cloudinary image if it exists
-        if (users[0]?.profile_image) {
-            const oldPublicId = extractPublicId(users[0].profile_image);
-            if (oldPublicId) {
-                await deleteFromCloudinary(oldPublicId).catch(() => {});
-            }
-        }
-
-        // Build folder: tiffincraft/profiles/<username>/
         const username = sanitizeFolderName(users[0]?.full_name || users[0]?.email || String(userId));
         const folder = `tiffincraft/profiles/${username}`;
 
-        // Upload to Cloudinary
+        if (users[0]?.profile_image) {
+            await safeDeleteCloudinaryUrl(users[0].profile_image, [folder]).catch(() => {});
+        }
+
         const result = await uploadToCloudinary(req.file.buffer, folder, {
             transformation: [
-                { width: 400, height: 400, crop: 'fill', gravity: 'face' },
-                { quality: 'auto:good' },
-                { fetch_format: 'auto' },
-            ],
+                { width: 400, height: 400, crop: "fill", gravity: "face" },
+                { quality: "auto:good" },
+                { fetch_format: "auto" }
+            ]
         });
 
         const imageUrl = result.secure_url;
@@ -1015,10 +1109,12 @@ export const updateProfileImage = async (req, res) => {
         });
     } catch (error) {
         console.error("updateProfileImage error:", error);
+        if (error.message === "Invalid file content signature.") {
+            return res.status(400).json({ success: false, message: "Invalid image file." });
+        }
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };

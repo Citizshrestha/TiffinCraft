@@ -17,7 +17,7 @@ const TERMINAL_STATUSES = new Set(["SUCCESS", "FAILED", "CANCELED", "REVERTED"])
  * separators are stripped before parsing.
  */
 function extractEsewaTotalAmount(rawPayload) {
-    const raw = rawPayload?.total_amount ?? rawPayload?.totalAmount;
+    const raw = rawPayload?.total_amount ?? rawPayload?.totalAmount ?? rawPayload?.amount;
     if (raw === undefined || raw === null || raw === "") return null;
     const parsed = Number(String(raw).replace(/,/g, "").trim());
     return Number.isFinite(parsed) ? parsed : null;
@@ -83,6 +83,17 @@ export async function applyConfirmedPaymentStatus(payment, confirmedStatus, refe
     }
 
     if (confirmedStatus === "SUCCESS") {
+        const paidAmount = extractEsewaTotalAmount(rawPayload);
+        const expectedAmount = Number(payment.amount);
+        if (paidAmount !== null && Number.isFinite(expectedAmount) && paidAmount + 0.01 < expectedAmount) {
+            console.error(`❌ Amount mismatch on order ${payment.order_id}: eSewa=${paidAmount}, expected=${expectedAmount}. Refusing to mark paid.`);
+            await db.promise().query(
+                "UPDATE payments SET status = 'FAILED', updated_at = NOW() WHERE id = ?",
+                [payment.id]
+            );
+            return { ...payment, status: "FAILED" };
+        }
+
         const [orders] = await db.promise().query("SELECT * FROM orders WHERE id = ?", [payment.order_id]);
         const order = orders[0];
         if (order && order.payment_status !== "paid") {
@@ -210,7 +221,14 @@ export const esewaCallback = async (req, res) => {
         }
 
         const fields = { product_code, amount, reference_code, correlation_id, status };
-        const validSignature = verifyEsewaSignature(fields, signed_field_names, signature, getEsewaSecretKey());
+        const requiredSignedFields = ["product_code", "amount", "correlation_id", "status"];
+        const validSignature = verifyEsewaSignature(
+            fields,
+            signed_field_names,
+            signature,
+            getEsewaSecretKey(),
+            requiredSignedFields
+        );
         if (!validSignature) {
             console.warn("⚠️  eSewa callback signature verification FAILED — payload rejected:", body);
             return res.status(400).json({ success: false, message: "Invalid signature." });
@@ -243,7 +261,13 @@ export const esewaCallback = async (req, res) => {
         if (confirmedStatus === "SUCCESS") {
             const [orders] = await db.promise().query("SELECT total_amount FROM orders WHERE id = ?", [payment.order_id]);
             const orderAmount = orders[0] ? Number(orders[0].total_amount) : null;
-            if (orderAmount === null || Math.abs(orderAmount - Number(amount)) > 0.01) {
+            const callbackAmount = Number(String(amount ?? "").replace(/,/g, "").trim());
+            if (
+                orderAmount === null ||
+                !Number.isFinite(orderAmount) ||
+                !Number.isFinite(callbackAmount) ||
+                Math.abs(orderAmount - callbackAmount) > 0.01
+            ) {
                 console.error(`❌ eSewa callback amount mismatch for order ${payment.order_id}: order=${orderAmount} callback=${amount}`);
                 return res.status(400).json({ success: false, message: "Amount mismatch." });
             }

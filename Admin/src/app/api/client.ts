@@ -7,6 +7,25 @@ export const BACKEND_ORIGIN: string = API_BASE_URL.replace(/\/api\/?$/, "");
 
 export const TOKEN_KEY = "tc_admin_token";
 export const USER_KEY = "tc_admin_user";
+export const AUTH_EXPIRED_EVENT = "tc:admin-auth-expired";
+
+export function readStoredToken(): string | null {
+  return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
+}
+
+export function clearStoredAuth(): void {
+  sessionStorage.removeItem(TOKEN_KEY);
+  sessionStorage.removeItem(USER_KEY);
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
+export function notifyAuthExpired(): void {
+  clearStoredAuth();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+  }
+}
 
 export class ApiError extends Error {
   status: number;
@@ -33,7 +52,7 @@ function extractMessage(data: any, fallback: string): string {
 
 async function request<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const { auth = true, headers, ...rest } = options;
-  const token = localStorage.getItem(TOKEN_KEY);
+  const token = readStoredToken();
 
   let res: Response;
   try {
@@ -57,6 +76,9 @@ async function request<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const data = isJson ? await res.json().catch(() => null) : null;
 
   if (!res.ok) {
+    if (auth && res.status === 401) {
+      notifyAuthExpired();
+    }
     throw new ApiError(extractMessage(data, "Request failed."), res.status, data);
   }
 

@@ -1,6 +1,7 @@
 import db from "../config/db.js";
 import bcrypt from "bcryptjs";
 import { sendEmail } from "../utils/emailService.js";
+import { escapeHtml } from "../utils/otpService.js";
 import { notifyCookApprovalUpdate } from "../utils/notificationHelper.js";
 import { applyDeliveryCommission } from "./commissionController.js";
 import { getNptMonthYear, toNpt } from "../utils/nepaliTime.js";
@@ -298,7 +299,7 @@ export const approveCook = async (req, res) => {
                         </p>
                     </div>
                     <p style="color: #333; font-size: 16px;">
-                        Hi <strong>${full_name}</strong>,
+                        Hi <strong>${escapeHtml(full_name)}</strong>,
                     </p>
                     <div style="text-align: center; margin: 24px 0;">
                         <div style="font-size: 48px;">🎉</div>
@@ -394,7 +395,7 @@ export const rejectCook = async (req, res) => {
                         </p>
                     </div>
                     <p style="color: #333; font-size: 16px;">
-                        Hi <strong>${full_name}</strong>,
+                        Hi <strong>${escapeHtml(full_name)}</strong>,
                     </p>
                     <p style="color: #555; font-size: 15px; line-height: 1.6;">
                         Thank you for applying to TiffinCraft. Unfortunately, we need some
@@ -402,7 +403,7 @@ export const rejectCook = async (req, res) => {
                     </p>
                     <div style="background: #FFF3E0; border-radius: 8px; padding: 16px; margin: 16px 0;">
                         <p style="color: #E65100; font-size: 14px; margin: 0;">
-                            ${rejectionReason}
+                            ${escapeHtml(rejectionReason)}
                         </p>
                     </div>
                     <p style="color: #555; font-size: 15px; line-height: 1.6;">

@@ -1,13 +1,26 @@
 import multer from 'multer';
+import os from 'os';
+import path from 'path';
+import crypto from 'crypto';
 
-// Configure multer to use memory storage (temporary)
-// Files will be held in memory as Buffer objects
-const storage = multer.memoryStorage();
+// Memory storage for small image uploads (capped at 5 MB)
+const imageMemoryStorage = multer.memoryStorage();
 
-// File filter to accept only images
-const fileFilter = (req, file, cb) => {
+// Disk storage in OS temp dir for chat media (up to 25 MB) so concurrent video
+// uploads never buffer large payloads into Node.js heap memory.
+const chatDiskStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, os.tmpdir());
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 10);
+    cb(null, `tc-chat-${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`);
+  }
+});
+
+const fileFilter = (_req, file, cb) => {
   const allowedMimeTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'];
-  
+
   if (allowedMimeTypes.includes(file.mimetype)) {
     cb(null, true);
   } else {
@@ -15,16 +28,16 @@ const fileFilter = (req, file, cb) => {
   }
 };
 
-// Configure multer
 const upload = multer({
-  storage: storage,
-  fileFilter: fileFilter,
+  storage: imageMemoryStorage,
+  fileFilter,
   limits: {
-    fileSize: 5 * 1024 * 1024 // 5MB limit
+    fileSize: 5 * 1024 * 1024, // 5MB limit
+    files: 10
   }
 });
 
-const chatMediaFileFilter = (req, file, cb) => {
+const chatMediaFileFilter = (_req, file, cb) => {
   const allowedMimeTypes = [
     'image/jpeg',
     'image/jpg',
@@ -46,33 +59,29 @@ const chatMediaFileFilter = (req, file, cb) => {
   }
 };
 
+const CHAT_MEDIA_MAX_MB = 25;
+
 const chatMediaUpload = multer({
-  storage: storage,
+  storage: chatDiskStorage,
   fileFilter: chatMediaFileFilter,
   limits: {
-    fileSize: 100 * 1024 * 1024
+    fileSize: CHAT_MEDIA_MAX_MB * 1024 * 1024,
+    files: 1
   }
 });
 
-// Middleware for single image upload
 export const uploadSingle = (fieldName) => upload.single(fieldName);
-
-// Middleware for multiple images upload
 export const uploadMultiple = (fieldName, maxCount = 10) => upload.array(fieldName, maxCount);
-
-// Middleware for multiple fields with images
 export const uploadFields = (fields) => upload.fields(fields);
-
-// Middleware for chat image/video upload
 export const uploadChatMediaSingle = (fieldName) => chatMediaUpload.single(fieldName);
 
-// Error handler for multer errors
 export const handleUploadError = (error, req, res, next) => {
   if (error instanceof multer.MulterError) {
     if (error.code === 'LIMIT_FILE_SIZE') {
+      const isChatMedia = req.originalUrl?.includes('/chat-media');
       return res.status(400).json({
         success: false,
-        message: 'File size too large. Maximum size is 5MB.'
+        message: `File size too large. Maximum size is ${isChatMedia ? CHAT_MEDIA_MAX_MB : 5}MB.`
       });
     }
     if (error.code === 'LIMIT_FILE_COUNT') {
@@ -86,14 +95,14 @@ export const handleUploadError = (error, req, res, next) => {
       message: `Upload error: ${error.message}`
     });
   }
-  
+
   if (error) {
     return res.status(400).json({
       success: false,
       message: error.message
     });
   }
-  
+
   next();
 };
 
@@ -104,4 +113,3 @@ export default {
   uploadChatMediaSingle,
   handleUploadError
 };
-

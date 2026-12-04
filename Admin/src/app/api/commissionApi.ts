@@ -1,4 +1,4 @@
-import { apiGet, apiPost, apiPut, ApiError, TOKEN_KEY } from "./client";
+import { apiGet, apiPost, apiPut, ApiError, notifyAuthExpired, readStoredToken } from "./client";
 import { formatJoinedDate } from "../utils/format";
 import { StatusType } from "../components/StatusBadge";
 
@@ -218,7 +218,7 @@ export async function updateAdminQr(bankDetails: BankDetails): Promise<void> {
  * multipart QR-upload calls).
  */
 export async function uploadAdminQrImage(file: File, qrType: "esewa" | "khalti" | "bank"): Promise<string> {
-  const token = localStorage.getItem(TOKEN_KEY);
+  const token = readStoredToken();
   const form = new FormData();
   form.append("document", file);
   form.append("qrType", qrType);
@@ -230,6 +230,9 @@ export async function uploadAdminQrImage(file: File, qrType: "esewa" | "khalti" 
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
+    if (res.status === 401) {
+      notifyAuthExpired();
+    }
     throw new ApiError(data?.message || "Failed to upload QR image.", res.status, data);
   }
   return data.data.url as string;

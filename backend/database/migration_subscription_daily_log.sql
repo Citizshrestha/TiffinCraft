@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS subscription_daily_log (
     -- sent             : cook handed it over, customer hasn't confirmed yet
     -- customer_skipped : customer opted out of this one day (no credit charged)
     -- cook_unavailable : cook closed for this date (bulk, no credit charged)
+    -- cook_delivery_unavailable : cook cancelled only this subscriber's delivery
     -- delivered        : the order was actually fulfilled — terminal, never overwritten
     -- missed           : the day passed with no delivery and no explicit skip
     --
@@ -38,7 +39,7 @@ CREATE TABLE IF NOT EXISTS subscription_daily_log (
     -- migration_subscription_day_handshake.sql, and an ENUM is stored as the
     -- ordinal of its value, so the two definitions have to agree position for
     -- position or an existing row changes meaning.
-    status ENUM('scheduled','customer_skipped','cook_unavailable','delivered','missed','sent')
+    status ENUM('scheduled','customer_skipped','cook_unavailable','delivered','missed','sent','cook_delivery_unavailable')
         NOT NULL DEFAULT 'scheduled',
 
     toggled_by ENUM('customer','cook','system') NULL COMMENT 'actor for dispute resolution; system = cron',

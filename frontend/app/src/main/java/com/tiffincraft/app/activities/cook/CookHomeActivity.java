@@ -1112,7 +1112,7 @@ public class CookHomeActivity extends AppCompatActivity {
             .addOnCompleteListener(task -> {
                 if (task.isSuccessful() && task.getResult() != null) {
                     String token = task.getResult();
-                    Log.d(TAG, "🔥 FCM token fetched: " + token);
+                    Log.d(TAG, "FCM token fetched");
                     
                     // Send token to server via SocketManager
                     socketManager.setFcmToken(token);

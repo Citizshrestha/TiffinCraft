@@ -82,6 +82,14 @@ public class CustomMeal {
     public boolean isConfirmed() { return isConfirmed; }
 
     public boolean isPending() { return "pending".equals(status); }
+    @SerializedName("can_respond") private Boolean canRespond;
+    @SerializedName("ms_until_cutoff") private Long msUntilCutoff;
+    @SerializedName("cutoff_date") private String cutoffDate;
+    @SerializedName("cutoff_label") private String cutoffLabel;
+    public boolean canRespond() { return canRespond == null || canRespond; }
+    public Long getMsUntilCutoff() { return msUntilCutoff; }
+    public String getCutoffDate() { return cutoffDate; }
+    public String getCutoffLabel() { return cutoffLabel; }
     public boolean isAccepted() { return "accepted".equals(status); }
     public boolean isDeclined() { return "declined".equals(status); }
     public boolean isCancelled() { return "cancelled".equals(status); }

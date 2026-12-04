@@ -23,10 +23,46 @@ export function signFields(fields, signedFieldNames, secretKey) {
     return generateEsewaSignature(message, secretKey);
 }
 
-/** Recomputes the signature over `fields` and compares it to `signature`. */
-export function verifyEsewaSignature(fields, signedFieldNames, signature, secretKey) {
-    if (!signature || !signedFieldNames) return false;
-    const expected = signFields(fields, signedFieldNames, secretKey);
+/**
+ * Recomputes the signature over `fields` and compares it to `signature`.
+ * When `requiredFields` is provided, every listed field must be present in
+ * `signedFieldNames` AND have a non-nullish value in `fields`.
+ */
+export function verifyEsewaSignature(fields, signedFieldNames, signature, secretKey, requiredFields = []) {
+    if (
+        !fields ||
+        typeof fields !== "object" ||
+        typeof signature !== "string" ||
+        !signature ||
+        typeof signedFieldNames !== "string" ||
+        !signedFieldNames ||
+        typeof secretKey !== "string" ||
+        !secretKey
+    ) {
+        return false;
+    }
+
+    const order = signedFieldNames.split(",").map((f) => f.trim()).filter(Boolean);
+    if (order.length === 0) return false;
+
+    const signedSet = new Set(order);
+    if (signedSet.size !== order.length) return false;
+
+    for (const requiredField of requiredFields) {
+        if (!signedSet.has(requiredField)) return false;
+    }
+
+    for (const field of order) {
+        if (
+            !Object.prototype.hasOwnProperty.call(fields, field) ||
+            fields[field] === undefined ||
+            fields[field] === null
+        ) {
+            return false;
+        }
+    }
+
+    const expected = signFields(fields, order.join(","), secretKey);
     // Both are base64 HMACs of the same fixed length — constant-time compare
     // avoids leaking timing info about how much of the signature matched.
     const a = Buffer.from(expected);

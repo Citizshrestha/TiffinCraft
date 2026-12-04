@@ -4,7 +4,7 @@ import {
 } from "../utils/subscriptionEvents.js";
 import {
     isValidDateString, getNptToday, daysBetween,
-    isDateLocked, getCutoffHour, formatCutoffLabel
+    isDateLocked, getCutoffHour, formatCutoffLabel, addDays, msUntilCutoff
 } from "../utils/nptTime.js";
 import { DAY_STATUS, getDayRow, logDayEvent } from "../utils/subscriptionDailyLog.js";
 import { formatDeliveryDate } from "../utils/notificationHelper.js";
@@ -274,6 +274,14 @@ export const respondToCustomMealRequest = async (req, res) => {
             });
         }
 
+        const cutoffHour = await getCutoffHour();
+        if (isDateLocked(reqRow.date_str, cutoffHour)) {
+            return res.status(409).json({ success: false,
+                message: `The meal-change deadline was ${formatCutoffLabel(cutoffHour)} Nepal time on ${addDays(reqRow.date_str, -1)}. The usual meal stays unchanged.` });
+        }
+        if (!['active', 'scheduled'].includes(reqRow.sub_status)) {
+            return res.status(409).json({ success: false, message: 'This subscription is not currently active or scheduled.' });
+        }
         const accepted = action === "accept";
         const newStatus = accepted ? "accepted" : "declined";
 
@@ -396,6 +404,7 @@ export const getCookCustomMealRequests = async (req, res) => {
              JOIN subscription_plans p ON p.id = s.plan_id
              LEFT JOIN meals m ON m.id = r.meal_id
              WHERE r.cook_id = ? AND r.status = 'pending'
+               AND s.status IN ('active', 'scheduled')
                AND NOT EXISTS (
                     SELECT 1 FROM subscription_daily_log dl
                     WHERE dl.subscription_id = r.subscription_id
@@ -410,7 +419,14 @@ export const getCookCustomMealRequests = async (req, res) => {
              ORDER BY r.delivery_date ASC, r.created_at ASC`,
             [cookId]
         );
-        return res.status(200).json({ success: true, viewer: 'cook', requests });
+        const cutoffHour = await getCutoffHour();
+        return res.status(200).json({ success: true, viewer: 'cook', requests: requests.map(request => ({
+            ...request,
+            can_respond: !isDateLocked(request.delivery_date, cutoffHour),
+            ms_until_cutoff: msUntilCutoff(request.delivery_date, cutoffHour),
+            cutoff_date: addDays(request.delivery_date, -1),
+            cutoff_label: formatCutoffLabel(cutoffHour)
+        })) });
     } catch (error) {
         console.error("getCookCustomMealRequests error:", error);
         return res.status(500).json({ success: false, message: "Server error.", error: error.message });

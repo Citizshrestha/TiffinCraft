@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS subscription_plan_items (
     plan_id INT NOT NULL,
     meal_id INT NOT NULL,
     quantity INT NOT NULL DEFAULT 1,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE COMMENT 'False while the cook temporarily removes this meal from subscription availability',
     FOREIGN KEY (plan_id) REFERENCES subscription_plans(id) ON DELETE CASCADE,
     FOREIGN KEY (meal_id) REFERENCES meals(id) ON DELETE CASCADE,
     INDEX idx_item_plan (plan_id)

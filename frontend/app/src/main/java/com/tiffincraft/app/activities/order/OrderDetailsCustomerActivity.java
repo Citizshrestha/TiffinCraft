@@ -280,7 +280,8 @@ public class OrderDetailsCustomerActivity extends AppCompatActivity {
                     binding.tvScanToPay.setVisibility(showQr ? android.view.View.VISIBLE : android.view.View.GONE);
                 }
                 if (binding.btnRequestRefund != null) {
-                    boolean canRefund = "paid".equals(paymentStatus) || "verified".equals(paymentStatus);
+                    boolean canRefund = "verified".equals(paymentStatus)
+                            || ("paid".equals(paymentStatus) && esewaConfirmed);
                     binding.btnRequestRefund.setVisibility(canRefund ? android.view.View.VISIBLE : android.view.View.GONE);
                 }
             }

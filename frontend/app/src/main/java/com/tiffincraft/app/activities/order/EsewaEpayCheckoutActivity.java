@@ -109,15 +109,20 @@ public class EsewaEpayCheckoutActivity extends AppCompatActivity {
         tvOpenInBrowser.setVisibility(View.GONE);
         tvOpenInBrowser.setOnClickListener(v -> openInExternalBrowser());
 
+        final boolean isDebugBuild = (getApplicationInfo().flags
+                & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
-        settings.setJavaScriptCanOpenWindowsAutomatically(true);
-        // eSewa's login page redirects to our own http:// LAN return URL after
-        // payment; without this, WebView can block that as insecure content
-        // once the page itself was loaded over https.
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        // Release builds forbid mixed content; debug builds allow compatibility mode for LAN return redirects.
+        settings.setMixedContentMode(isDebugBuild
+                ? WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                : WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
         // WebView's default UA carries the "; wv" marker, which Google's
         // reCAPTCHA treats differently (and sometimes refuses) than a normal
@@ -138,12 +143,22 @@ public class EsewaEpayCheckoutActivity extends AppCompatActivity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
-                if ("tiffincraft".equals(url.getScheme())) {
-                    startActivity(new Intent(Intent.ACTION_VIEW, url));
+                String scheme = url != null ? url.getScheme() : null;
+                if ("tiffincraft".equalsIgnoreCase(scheme)) {
+                    Intent returnIntent = new Intent(Intent.ACTION_VIEW, url);
+                    returnIntent.setPackage(getPackageName());
+                    startActivity(returnIntent);
                     finish();
                     return true;
                 }
-                return false;
+                if ("https".equalsIgnoreCase(scheme)) {
+                    return false;
+                }
+                if (isDebugBuild && "http".equalsIgnoreCase(scheme)) {
+                    return false;
+                }
+                // Block unexpected/dangerous schemes (file:, content:, javascript:, intent:, or http: in release)
+                return true;
             }
 
             @Override
@@ -264,6 +279,19 @@ public class EsewaEpayCheckoutActivity extends AppCompatActivity {
      * has no API to load a URL with a POST body + arbitrary form fields directly.
      */
     private void loadAutoSubmitForm(String formUrl, Map<String, String> fields) {
+        Uri formOrigin = formUrl != null ? Uri.parse(formUrl) : null;
+        String scheme = formOrigin != null ? formOrigin.getScheme() : null;
+        String host = formOrigin != null ? formOrigin.getHost() : null;
+        boolean validEsewaOrigin = "https".equalsIgnoreCase(scheme)
+                && host != null
+                && (host.equalsIgnoreCase("esewa.com.np")
+                        || host.toLowerCase(java.util.Locale.US).endsWith(".esewa.com.np"));
+        if (!validEsewaOrigin) {
+            Toast.makeText(this, "Invalid payment gateway URL.", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+
         StringBuilder inputs = new StringBuilder();
         for (Map.Entry<String, String> entry : fields.entrySet()) {
             inputs.append("<input type=\"hidden\" name=\"")
@@ -278,8 +306,7 @@ public class EsewaEpayCheckoutActivity extends AppCompatActivity {
                 + inputs
                 + "</form></body></html>";
 
-        Uri formOrigin = Uri.parse(formUrl);
-        String baseUrl = formOrigin.getScheme() + "://" + formOrigin.getHost();
+        String baseUrl = scheme + "://" + host;
         webView.loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null);
     }
 

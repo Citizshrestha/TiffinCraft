@@ -1,5 +1,11 @@
+import crypto from "crypto";
 import db from "../config/db.js";
 import { fetchPlanWithItems } from "./subscriptionPlanController.js";
+import {
+    isOwnedCloudinaryAsset,
+    parseCloudinaryAssetUrl,
+    validateBufferMagicBytes
+} from "../services/uploadService.js";
 import {
     notifySubscriptionPaymentSubmitted,
     notifySubscriptionVerified,
@@ -268,21 +274,72 @@ export const uploadSubscriptionScreenshot = async (req, res) => {
         if (sub.customer_id !== customerId) {
             return res.status(403).json({ success: false, message: "This subscription does not belong to you." });
         }
+        if (["cancelled", "completed", "active", "scheduled", "verified"].includes(sub.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot submit payment proof for a "${sub.status}" subscription.`
+            });
+        }
         if (!["pending", "rejected", "failed"].includes(sub.payment_status)) {
             return res.status(400).json({ success: false, message: `Cannot submit payment proof — this subscription's payment is already "${sub.payment_status}".` });
         }
 
-        // Moves the lifecycle to 'pending_verification': the customer's side is
-        // done and the ball is entirely in the cook's court. Distinct from
-        // 'pending_payment' so the cook's subscriber list can show "N waiting on
-        // you" without also counting people who never paid.
-        await db.promise().query(
-            `UPDATE subscriptions
-             SET payment_screenshot_url = ?, payment_status = 'submitted',
-                 status = CASE WHEN status = 'pending_payment' THEN 'pending_verification' ELSE status END
-             WHERE id = ?`,
-            [payment_screenshot_url, id]
-        );
+        const allowedPrefixes = [
+            `tiffincraft/documents/${customerId}/subscription_payment/${sub.id}`,
+            `tiffincraft/documents/${customerId}/subscription_payment`
+        ];
+        if (!isOwnedCloudinaryAsset(payment_screenshot_url, allowedPrefixes)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid payment screenshot URL. Please upload your screenshot through the app."
+            });
+        }
+
+        // Compute SHA-256 of actual screenshot bytes to prevent reusing old payment proofs
+        let screenshotHash = null;
+        if (parseCloudinaryAssetUrl(payment_screenshot_url, { allowedResourceTypes: ["image"] })) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 8000);
+            try {
+                const resp = await fetch(payment_screenshot_url, {
+                    signal: controller.signal,
+                    redirect: "error"
+                });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const buf = Buffer.from(await resp.arrayBuffer());
+                if (buf.length > 10 * 1024 * 1024 || !validateBufferMagicBytes(buf, { allowVideo: false })) {
+                    throw new Error("invalid screenshot payload");
+                }
+                screenshotHash = crypto.createHash("sha256").update(buf).digest("hex");
+            } catch (hashErr) {
+                console.error("Subscription screenshot hash check failed:", hashErr.message);
+                return res.status(422).json({
+                    success: false,
+                    message: "Could not verify the uploaded payment screenshot. Please re-upload the image and try again."
+                });
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        try {
+            await db.promise().query(
+                `UPDATE subscriptions
+                 SET payment_screenshot_url = ?, payment_screenshot_hash = ?,
+                     payment_status = 'submitted', payment_submitted_at = NOW(),
+                     status = CASE WHEN status IN ('pending_payment', 'accepted') THEN 'pending_verification' ELSE status END
+                 WHERE id = ?`,
+                [payment_screenshot_url, screenshotHash, id]
+            );
+        } catch (dupErr) {
+            if (dupErr.code === "ER_DUP_ENTRY") {
+                return res.status(409).json({
+                    success: false,
+                    message: "This payment screenshot has already been used for another subscription."
+                });
+            }
+            throw dupErr;
+        }
 
         await logDayEvent({
             subscriptionId: id,

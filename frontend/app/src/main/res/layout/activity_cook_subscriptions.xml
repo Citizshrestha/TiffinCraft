@@ -269,7 +269,7 @@
                             <TextView
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:text="Today's Deliveries"
+                                android:text="Today's Meals and Requests"
                                 android:textColor="@color/white"
                                 android:textSize="15sp"
                                 android:textStyle="bold" />
@@ -279,7 +279,7 @@
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="2dp"
                                 android:alpha="0.85"
-                                android:text="Who you're cooking for, and closing a day"
+                                android:text="Answer requests and see what to prepare"
                                 android:textColor="@color/white"
                                 android:textSize="12sp" />
                         </LinearLayout>

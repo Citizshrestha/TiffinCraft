@@ -31,35 +31,35 @@ import maintenanceRoutes from "./routes/maintenanceRoutes.js";
 import { startSubscriptionJob } from "./jobs/subscriptionOrderJob.js";
 import { startEsewaBookingCleanupJob } from "./jobs/esewaBookingCleanupJob.js";
 import { startCommissionSettlementJob } from "./jobs/commissionSettlementJob.js";
+import { startCookWorkspaceReminders } from "./jobs/cookWorkspaceReminderJob.js";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 import fs from "fs";
 import getLanIp from "./utils/lanIp.js";
 import { initFirebase } from "./config/firebaseAdmin.js";
 import { markOnline, markOffline, isOnline } from "./utils/onlineUsers.js";
+import { computePasswordFingerprint } from "./utils/jwt.js";
 
 dotenv.config();
 
 const app = express();
+app.disable("x-powered-by");
+
 const server = http.createServer(app);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-
 
 const allowedOrigins = (process.env.CLIENT_URL || "")
     .split(",")
     .map((o) => o.trim().replace(/\/$/, ""))
     .filter(Boolean);
 
-
 const DEV_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2|192\.168\.\d{1,3}\.\d{1,3})(:\d+)?$/;
-
 
 const loggedRejections = new Set();
 
 function corsOrigin(origin, callback) {
-
     if (!origin) return callback(null, true);
 
     const normalized = origin.replace(/\/$/, "");
@@ -72,9 +72,6 @@ function corsOrigin(origin, callback) {
         loggedRejections.add(normalized);
         console.warn(`⚠️  CORS rejected origin: ${normalized} — add it to CLIENT_URL if it is yours`);
     }
-    // callback(null, false) omits Access-Control-Allow-Origin, so the browser
-    // blocks the response. Deliberately NOT callback(new Error(...)), which
-    // would return a 500 and make a config typo look like a server crash.
     return callback(null, false);
 }
 
@@ -86,17 +83,64 @@ const io = new Server(server, {
     }
 });
 
-io.use((socket, next) => {
-    const token = socket.handshake.auth.token;
-    if (!token) {
-        return next(new Error('Authentication required'));
-    }
+/** Emit presence updates only to users who share a conversation with userId. */
+async function emitPresenceToConversationPeers(userId, onlineState) {
     try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        socket.user = decoded;
+        const [peers] = await db.promise().query(
+            `SELECT DISTINCT IF(customer_id = ?, cook_id, customer_id) AS peer_id
+             FROM conversations
+             WHERE customer_id = ? OR cook_id = ?`,
+            [userId, userId, userId]
+        );
+        for (const row of peers) {
+            if (row.peer_id) {
+                io.to(`user_${row.peer_id}`).emit("presenceChanged", {
+                    user_id: userId,
+                    is_online: onlineState
+                });
+            }
+        }
+    } catch (err) {
+        console.error("Failed to broadcast scoped presence update:", err.message);
+    }
+}
+
+io.use(async (socket, next) => {
+    const token = socket.handshake.auth?.token;
+    if (!token || typeof token !== "string") {
+        return next(new Error("Authentication required"));
+    }
+    let decoded;
+    try {
+        decoded = jwt.verify(token, process.env.JWT_SECRET);
+    } catch (_error) {
+        return next(new Error("Invalid token"));
+    }
+
+    try {
+        const [users] = await db.promise().query(
+            "SELECT id, role, is_active, password_hash FROM users WHERE id = ? LIMIT 1",
+            [decoded.id]
+        );
+        const currentUser = users[0];
+        if (!currentUser || !currentUser.is_active) {
+            return next(new Error("Account inactive"));
+        }
+        if (typeof currentUser.password_hash === "string") {
+            const expectedFp = computePasswordFingerprint(currentUser.password_hash);
+            if (!decoded.pwd_fp || decoded.pwd_fp !== expectedFp) {
+                return next(new Error("Session expired"));
+            }
+        }
+        socket.user = {
+            ...decoded,
+            id: currentUser.id,
+            role: currentUser.role
+        };
         next();
-    } catch (error) {
-        next(new Error('Invalid token'));
+    } catch (err) {
+        console.error("Socket authentication lookup failed:", err.message);
+        next(new Error("Authentication unavailable"));
     }
 });
 
@@ -104,60 +148,68 @@ io.on("connection", (socket) => {
     console.log(`🔌 Socket connected: ${socket.id} (User: ${socket.user.id})`);
     socket.join(`user_${socket.user.id}`);
 
-    // Presence: only broadcast on the FIRST connection for this user (refcount
-    // was 0 before this call) — a second tab/device shouldn't re-announce "online".
     const wasOnline = isOnline(socket.user.id);
     markOnline(socket.user.id);
     if (!wasOnline) {
-        io.emit("presenceChanged", { user_id: socket.user.id, is_online: true });
+        emitPresenceToConversationPeers(socket.user.id, true);
     }
 
- socket.on("joinChatRoom", async (conversationId) => {
-     try {
-         const [rows] = await db.promise().query(
-             "SELECT customer_id, cook_id FROM conversations WHERE id = ?",
-             [conversationId]
-         );
-         if (rows.length > 0) {
-             const c = rows[0];
-             if (c.customer_id === socket.user.id || c.cook_id === socket.user.id) {
-                 socket.join(`chat_${conversationId}`);
-                 console.log(`💬 Socket ${socket.id} joined chat_${conversationId}`);
-             } else {
-                 console.warn(`⚠️  Socket ${socket.id} denied access to chat_${conversationId}`);
-             }
-         }
-     } catch (error) {
-         console.error("Error joining chat room:", error);
-     }
- });
+    socket.on("joinChatRoom", async (conversationId) => {
+        const convId = parseInt(conversationId, 10);
+        if (!Number.isInteger(convId) || convId <= 0) return;
+        try {
+            const [rows] = await db.promise().query(
+                "SELECT customer_id, cook_id FROM conversations WHERE id = ?",
+                [convId]
+            );
+            if (rows.length > 0) {
+                const c = rows[0];
+                if (c.customer_id === socket.user.id || c.cook_id === socket.user.id) {
+                    socket.join(`chat_${convId}`);
+                    console.log(`💬 Socket ${socket.id} joined chat_${convId}`);
+                } else {
+                    console.warn(`⚠️  Socket ${socket.id} denied access to chat_${convId}`);
+                }
+            }
+        } catch (error) {
+            console.error("Error joining chat room:", error);
+        }
+    });
 
- socket.on("leaveChatRoom", (conversationId) => {
-     socket.leave(`chat_${conversationId}`);
- });
+    socket.on("leaveChatRoom", (conversationId) => {
+        const convId = parseInt(conversationId, 10);
+        if (Number.isInteger(convId) && convId > 0) {
+            socket.leave(`chat_${convId}`);
+        }
+    });
 
- socket.on("chatTyping", (data) => {
-     if (data && data.conversation_id) {
-         socket.to(`chat_${data.conversation_id}`).emit("chatTyping", {
-             conversation_id: data.conversation_id,
-             user_id: socket.user.id
-         });
-     }
- });
+    socket.on("chatTyping", (data) => {
+        const convId = parseInt(data?.conversation_id, 10);
+        if (!Number.isInteger(convId) || convId <= 0) return;
+        const roomName = `chat_${convId}`;
+        // Require the socket to have legitimately joined the conversation room first
+        if (!socket.rooms.has(roomName)) return;
+        socket.to(roomName).emit("chatTyping", {
+            conversation_id: convId,
+            user_id: socket.user.id
+        });
+    });
 
     socket.on("joinOrderRoom", async (orderId) => {
+        const parsedOrderId = parseInt(orderId, 10);
+        if (!Number.isInteger(parsedOrderId) || parsedOrderId <= 0) return;
         try {
             const [order] = await db.promise().query(
                 "SELECT customer_id, cook_id FROM orders WHERE id = ?",
-                [orderId]
+                [parsedOrderId]
             );
             if (order.length > 0) {
                 const o = order[0];
                 if (o.customer_id === socket.user.id || o.cook_id === socket.user.id) {
-                    socket.join(`order_${orderId}`);
-                    console.log(`📦 Socket ${socket.id} joined order_${orderId}`);
+                    socket.join(`order_${parsedOrderId}`);
+                    console.log(`📦 Socket ${socket.id} joined order_${parsedOrderId}`);
                 } else {
-                    console.warn(`⚠️  Socket ${socket.id} denied access to order_${orderId}`);
+                    console.warn(`⚠️  Socket ${socket.id} denied access to order_${parsedOrderId}`);
                 }
             }
         } catch (error) {
@@ -166,9 +218,9 @@ io.on("connection", (socket) => {
     });
 
     socket.on("joinCookRoom", (cookId) => {
-        if (socket.user.role === 'cook' && socket.user.id === parseInt(cookId)) {
-            socket.join(`cook_${cookId}`);
-            console.log(`👨‍🍳 Cook ${cookId} joined their room`);
+        if (socket.user.role === "cook" && socket.user.id === parseInt(cookId, 10)) {
+            socket.join(`cook_${socket.user.id}`);
+            console.log(`👨‍🍳 Cook ${socket.user.id} joined their room`);
         } else {
             console.warn(`⚠️  Socket ${socket.id} denied access to cook room ${cookId}`);
         }
@@ -178,12 +230,24 @@ io.on("connection", (socket) => {
         console.log(`🔌 Socket disconnected: ${socket.id}`);
         markOffline(socket.user.id);
         if (!isOnline(socket.user.id)) {
-            io.emit("presenceChanged", { user_id: socket.user.id, is_online: false });
+            emitPresenceToConversationPeers(socket.user.id, false);
         }
     });
 });
 
 app.set("io", io);
+
+// Baseline HTTP security headers across all responses
+app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "geolocation=(self), camera=(), microphone=()");
+    if (process.env.NODE_ENV === "production") {
+        res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    next();
+});
 
 if (allowedOrigins.length) {
     console.log(`🔒 CORS allowlist: ${allowedOrigins.join(", ")}`);
@@ -201,12 +265,11 @@ app.use(cors({
     credentials: true
 }));
 
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
-app.use("/uploads", express.static(join(__dirname, "uploads")));
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 
 app.use((req, _res, next) => {
-    console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
+    console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
     next();
 });
 
@@ -219,11 +282,6 @@ app.get("/", (_req, res) => {
     });
 });
 
-// Deliberately does NOT touch the database. An external uptime monitor hits
-// this every 5 minutes to keep the free-tier host awake, and TiDB Cloud
-// Serverless is billed per Request Unit — a DB round-trip per ping would burn
-// quota forever to answer a question ("is the process up?") that needs no DB.
-// Use /api/health/db when you actually want to check the database.
 app.get("/api/health", (_req, res) => {
     res.status(200).json({
         status: "ok",
@@ -232,17 +290,13 @@ app.get("/api/health", (_req, res) => {
     });
 });
 
-// Deeper check: verifies a pooled connection can actually be acquired.
-// Not for the keep-alive pinger — for humans and deploy smoke tests.
 app.get("/api/health/db", (_req, res) => {
     db.getConnection((err, connection) => {
         if (err) {
             return res.status(503).json({
                 status: "error",
                 database: "disconnected",
-                // err.message only — never err.stack or the pool config, which
-                // would surface the host and user in a public response.
-                error: err.message,
+                ...(process.env.NODE_ENV !== "production" ? { error: err.message } : {}),
                 timestamp: new Date().toISOString()
             });
         }
@@ -255,15 +309,15 @@ app.get("/api/health/db", (_req, res) => {
     });
 });
 
-// ── Dynamic tunnel URL discovery ──────────────────────────────
-// The Android app calls this (via the PC's stable LAN IP) at startup to fetch
-// the CURRENT public tunnel URL. This means the tunnel URL can change/rotate
-// freely (localtunnel restarts, PC reboot, etc.) without ever needing to
-// rebuild or reinstall the APK — the app self-heals its BASE_URL at runtime.
+// ── Dynamic tunnel URL discovery (development only) ──────────
 const tunnelConfigPath = join(__dirname, "tunnel-config.json");
 const LAN_IP = getLanIp();
 
 app.get("/api/config", (_req, res) => {
+    if (process.env.NODE_ENV === "production") {
+        return res.status(404).json({ message: "Route not found." });
+    }
+
     let tunnelConfig = null;
     try {
         if (fs.existsSync(tunnelConfigPath)) {
@@ -273,10 +327,8 @@ app.get("/api/config", (_req, res) => {
         console.warn("⚠️  Could not read tunnel-config.json:", e.message);
     }
 
-    // Always include the LAN fallback so the app can use it directly
-    // when on the same WiFi network, even if the tunnel is down.
     res.json({
-        tunnel: tunnelConfig, // { baseUrl, serverUrl, updatedAt } or null if tunnel never started
+        tunnel: tunnelConfig,
         lan: {
             baseUrl: `http://${LAN_IP}:${PORT}/api/`,
             serverUrl: `http://${LAN_IP}:${PORT}`
@@ -314,22 +366,17 @@ app.use((_req, res) => {
 
 app.use((err, _req, res, _next) => {
     console.error(`[ERROR] ${err.stack || err.message}`);
-    res.status(err.status || 500).json({
-        message: err.message || "Internal server error."
+    const status = err.status || 500;
+    res.status(status).json({
+        message: status >= 500 ? "Internal server error." : (err.message || "Request error.")
     });
 });
 
 const PORT = process.env.PORT || 5000;
 
-// ── Environment preflight ─────────────────────────────────────
-// Follows the same "fail loud at boot, not silently at the first real payment"
-// principle already used in esewaClient.js. On a hosted deploy the only thing
-// you get is the build log, so every missing variable has to announce itself
-// there rather than surfacing as a confusing 500 an hour later.
 (function preflightEnv() {
     const isProd = process.env.NODE_ENV === "production";
 
-    // Without these the process cannot function correctly at all.
     const fatal = ["DB_HOST", "DB_USER", "DB_NAME", "JWT_SECRET"].filter((k) => !process.env[k]);
     if (fatal.length) {
         console.error(`❌ Missing required environment variable(s): ${fatal.join(", ")}`);
@@ -339,9 +386,6 @@ const PORT = process.env.PORT || 5000;
 
     if (!isProd) return;
 
-    // Production-only. Each of these degrades or breaks a feature rather than
-    // stopping boot, so they warn instead of exiting — but they are loud,
-    // because NODE_ENV=production disables every sandbox/dev fallback.
     const checks = [
         ["PUBLIC_BASE_URL", "eSewa redirect/callback URLs will fall back to an unreachable LAN address — payments cannot complete"],
         ["ESEWA_EPAY_PRODUCT_CODE", "ePay v2 sandbox defaults are disabled in production — subscription payment forms would be signed with null"],
@@ -373,12 +417,9 @@ db.getConnection((err, connection) => {
     connection.release();
     console.log("✅ Database connected");
 
-    // Initialize Firebase Admin SDK for FCM push notifications
     initFirebase();
 
     if (process.env.BREVO_API_KEY) {
-        // Primary transport is HTTPS, so a blocked outbound 587 (Render free tier)
-        // is expected here and must not read as "email is broken".
         console.log("✅ Mail transport — Brevo HTTPS API (SMTP is fallback only)");
     } else {
         transporter.verify((smtpErr) => {
@@ -391,20 +432,14 @@ db.getConnection((err, connection) => {
         });
     }
 
-    // Start subscription auto-order cron job (runs daily at 06:00)
     startSubscriptionJob();
-
-    // Auto-cancels stale eSewa BOOKED payments (every 5 min)
     startEsewaBookingCleanupJob();
-
-    // Generates monthly commission settlement dues for cooks (1st of month)
     startCommissionSettlementJob();
+    startCookWorkspaceReminders(io);
 
     server.listen(PORT, "0.0.0.0", () => {
         console.log(`\n✅ Server running on port ${PORT}`);
         if (process.env.NODE_ENV === "production") {
-            // The LAN/emulator addresses below are meaningless on a hosted
-            // box; print what an operator can actually reach instead.
             const base = process.env.PUBLIC_BASE_URL || "(PUBLIC_BASE_URL not set)";
             console.log(`🌍 Public base:      ${base}`);
             console.log(`🔍 Health check:     ${base}/api/health`);
@@ -418,7 +453,6 @@ db.getConnection((err, connection) => {
     });
 });
 
-// ── Graceful Shutdown ─────────────────────────────────────
 const shutdown = (signal) => {
     console.log(`\n${signal} received — shutting down gracefully`);
     server.close(() => {

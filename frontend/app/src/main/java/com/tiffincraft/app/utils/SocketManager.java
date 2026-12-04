@@ -322,6 +322,13 @@ public class SocketManager {
         }
     }
 
+    /** Remove only this screen's listener; retain the internal chat dispatcher. */
+    public void off(String event, Emitter.Listener listener) {
+        if (screenListeners.get(event) != listener) return;
+        screenListeners.remove(event);
+        if (socket != null && !"chatNotification".equals(event)) socket.off(event, listener);
+    }
+
     public void offChatListeners() {
         String[] events = {"newChatMessage", "chatMessagesRead", "chatTyping",
                 "chatMessageEdited", "chatMessageDeleted", "presenceChanged"};

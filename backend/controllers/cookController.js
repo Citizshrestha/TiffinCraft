@@ -1,6 +1,43 @@
 import db from "../config/db.js";
-import { uploadToCloudinary, deleteFromCloudinary, extractPublicId, sanitizeFolderName } from "../services/uploadService.js";
+import {
+    uploadToCloudinary,
+    isOwnedCloudinaryAsset,
+    safeDeleteCloudinaryUrl,
+    sanitizeFolderName
+} from "../services/uploadService.js";
 
+const PUBLIC_COOK_COLUMNS = `
+    cp.user_id,
+    cp.kitchen_name,
+    cp.food_type,
+    cp.description,
+    cp.bio,
+    cp.specialties,
+    cp.capacity_per_day,
+    cp.rating,
+    cp.total_orders,
+    cp.is_verified,
+    cp.is_approved,
+    cp.is_holiday_mode,
+    cp.operating_hours
+`;
+
+function sanitizePublicBankQrJson(rawBankDetails) {
+    if (!rawBankDetails) return null;
+    try {
+        const parsed = typeof rawBankDetails === "string" ? JSON.parse(rawBankDetails) : rawBankDetails;
+        if (!parsed || typeof parsed !== "object") return null;
+        const out = {};
+        for (const key of ["esewa_qr_url", "khalti_qr_url", "bank_qr_url"]) {
+            if (typeof parsed[key] === "string" && parsed[key].startsWith("https://res.cloudinary.com/")) {
+                out[key] = parsed[key];
+            }
+        }
+        return Object.keys(out).length > 0 ? JSON.stringify(out) : null;
+    } catch {
+        return null;
+    }
+}
 
 export const setupCookProfile = async (req, res) => {
     try {
@@ -37,13 +74,11 @@ export const setupCookProfile = async (req, res) => {
             success: true,
             message: "Cook profile set up successfully!"
         });
-
     } catch (error) {
         console.error("setupCookProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -59,60 +94,51 @@ export const uploadCookProfileImage = async (req, res) => {
             });
         }
 
-        // Fetch current user to get username and existing image
         const [users] = await db.promise().query(
             "SELECT profile_image, full_name, email FROM users WHERE id = ?",
             [userId]
         );
 
-        // Delete old Cloudinary image if it exists
-        if (users[0]?.profile_image) {
-            const oldPublicId = extractPublicId(users[0].profile_image);
-            if (oldPublicId) {
-                await deleteFromCloudinary(oldPublicId).catch(() => {});
-            }
-        }
-
-        // Build folder: tiffincraft/profiles/<username>/
         const username = sanitizeFolderName(users[0]?.full_name || users[0]?.email || String(userId));
         const folder = `tiffincraft/profiles/${username}`;
 
-        // Upload to Cloudinary
+        if (users[0]?.profile_image) {
+            await safeDeleteCloudinaryUrl(users[0].profile_image, [folder]).catch(() => {});
+        }
+
         const result = await uploadToCloudinary(req.file.buffer, folder, {
             transformation: [
-                { width: 400, height: 400, crop: 'fill', gravity: 'face' },
-                { quality: 'auto:good' },
-                { fetch_format: 'auto' },
-            ],
+                { width: 400, height: 400, crop: "fill", gravity: "face" },
+                { quality: "auto:good" },
+                { fetch_format: "auto" }
+            ]
         });
 
         const imageUrl = result.secure_url;
 
-        // Update user profile image
         await db.promise().query(
             "UPDATE users SET profile_image = ? WHERE id = ?",
             [imageUrl, userId]
         );
 
-        // Shape must match the Android UploadResponse model ({ data: { url } });
-        // returning image_url at the top level made getData() null and crashed
-        // the app with a NullPointerException on getData().getUrl().
         return res.status(200).json({
             success: true,
             message: "Profile image uploaded successfully.",
             image_url: imageUrl,
             data: { url: imageUrl }
         });
-
     } catch (error) {
         console.error("uploadCookProfileImage error:", error);
+        if (error.message === "Invalid file content signature.") {
+            return res.status(400).json({ success: false, message: "Invalid image file." });
+        }
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
+
 export const getMyCookProfile = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -135,25 +161,22 @@ export const getMyCookProfile = async (req, res) => {
             });
         }
 
-        // Convert DECIMAL rating to real number; prefer the live review average
         const liveRating = parseFloat(profiles[0].live_rating) || 0;
         const formattedProfile = {
             ...profiles[0],
             rating: liveRating > 0 ? liveRating : (parseFloat(profiles[0].rating) || 0),
-            total_reviews: parseInt(profiles[0].total_reviews) || 0
+            total_reviews: parseInt(profiles[0].total_reviews, 10) || 0
         };
 
         return res.status(200).json({
             success: true,
             profile: formattedProfile
         });
-
     } catch (error) {
         console.error("getMyCookProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -221,13 +244,11 @@ export const updateCookProfile = async (req, res) => {
             success: true,
             message: "Profile updated successfully."
         });
-
     } catch (error) {
         console.error("updateCookProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -236,9 +257,7 @@ export const getAllCooks = async (req, res) => {
     try {
         const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
 
-        // u.id AS id must come after cp.* so it overrides cp.id (cook_profiles PK) —
-        // every other endpoint (getCookById, getMealsByCook, favorites) keys cooks by users.id.
-        let query = `SELECT cp.*, u.full_name, u.profile_image, u.address, u.id AS id,
+        let query = `SELECT ${PUBLIC_COOK_COLUMNS}, u.full_name, u.profile_image, u.address, u.id AS id,
                     (SELECT COUNT(*) FROM meals m WHERE m.cook_id = u.id AND m.is_available = TRUE) AS dish_count,
                     (SELECT COUNT(*) FROM reviews r WHERE r.cook_id = u.id) AS review_count
              FROM cook_profiles cp
@@ -257,39 +276,38 @@ export const getAllCooks = async (req, res) => {
 
         const [cooks] = await db.promise().query(query, params);
 
-        // Convert DECIMAL rating to real number
-        const formattedCooks = cooks.map(cook => ({
+        const formattedCooks = cooks.map((cook) => ({
             ...cook,
-            rating: parseFloat(cook.rating)
+            rating: parseFloat(cook.rating) || 0
         }));
 
         return res.status(200).json({
             success: true,
             cooks: formattedCooks
         });
-
     } catch (error) {
         console.error("getAllCooks error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
+
 export const getCookById = async (req, res) => {
     try {
         const { cookId } = req.params;
 
         const [cooks] = await db.promise().query(
-            `SELECT cp.*, u.full_name, u.profile_image, u.address, u.email, u.phone, u.id AS id,
+            `SELECT ${PUBLIC_COOK_COLUMNS}, cp.bank_details,
+                    u.full_name, u.profile_image, u.address, u.id AS id,
                     (SELECT COUNT(*) FROM meals m WHERE m.cook_id = u.id AND m.is_available = TRUE) AS dish_count,
                     (SELECT COUNT(*) FROM reviews r WHERE r.cook_id = u.id) AS review_count,
                     (SELECT COUNT(*) FROM reviews r WHERE r.cook_id = u.id) AS total_reviews,
                     (SELECT COUNT(*) FROM orders o WHERE o.cook_id = u.id AND o.status IN ('delivered', 'completed')) AS total_orders
              FROM cook_profiles cp
              JOIN users u ON cp.user_id = u.id
-             WHERE u.id = ? AND u.is_active = TRUE`,
+             WHERE u.id = ? AND u.is_active = TRUE AND cp.is_approved = TRUE`,
             [cookId]
         );
 
@@ -300,23 +318,21 @@ export const getCookById = async (req, res) => {
             });
         }
 
-        // Convert DECIMAL rating to real number
         const formattedCook = {
             ...cooks[0],
-            rating: parseFloat(cooks[0].rating)
+            bank_details: sanitizePublicBankQrJson(cooks[0].bank_details),
+            rating: parseFloat(cooks[0].rating) || 0
         };
 
         return res.status(200).json({
             success: true,
             cook: formattedCook
         });
-
     } catch (error) {
         console.error("getCookById error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
@@ -325,7 +341,6 @@ export const getCookDashboard = async (req, res) => {
     try {
         const cookId = req.user.id;
 
-        // Get today's orders count
         const [[todayOrders]] = await db.promise().query(
             `SELECT COUNT(*) as count
              FROM orders
@@ -333,7 +348,6 @@ export const getCookDashboard = async (req, res) => {
             [cookId]
         );
 
-        // Get yesterday's orders count for percentage calculation
         const [[yesterdayOrders]] = await db.promise().query(
             `SELECT COUNT(*) as count
              FROM orders
@@ -341,7 +355,6 @@ export const getCookDashboard = async (req, res) => {
             [cookId]
         );
 
-        // Calculate today's orders percentage change
         const todayOrdersCount = todayOrders.count || 0;
         const yesterdayOrdersCount = yesterdayOrders.count || 0;
         let todayOrdersChange = 0;
@@ -351,8 +364,6 @@ export const getCookDashboard = async (req, res) => {
             todayOrdersChange = 100;
         }
 
-        // Get today's earnings (only delivered orders count as earned revenue)
-        // Use Nepal time to ensure accurate daily tracking, not UTC
         const [[todayEarnings]] = await db.promise().query(
             `SELECT COALESCE(SUM(total_amount), 0) as amount
              FROM orders
@@ -362,7 +373,6 @@ export const getCookDashboard = async (req, res) => {
             [cookId]
         );
 
-        // Get yesterday's earnings for percentage calculation
         const [[yesterdayEarnings]] = await db.promise().query(
             `SELECT COALESCE(SUM(total_amount), 0) as amount
              FROM orders
@@ -372,7 +382,6 @@ export const getCookDashboard = async (req, res) => {
             [cookId]
         );
 
-        // Calculate earnings percentage change
         const todayEarningsAmount = parseFloat(todayEarnings.amount) || 0;
         const yesterdayEarningsAmount = parseFloat(yesterdayEarnings.amount) || 0;
         let todayEarningsChange = 0;
@@ -382,7 +391,6 @@ export const getCookDashboard = async (req, res) => {
             todayEarningsChange = 100;
         }
 
-        // Get active subscriptions (status = 'active' or 'scheduled')
         const [[activeSubscriptions]] = await db.promise().query(
             `SELECT COUNT(*) as count
              FROM subscriptions
@@ -393,9 +401,8 @@ export const getCookDashboard = async (req, res) => {
         );
 
         const activeOrdersCount = activeSubscriptions.count || 0;
-        let activeOrdersChange = 0;
+        const activeOrdersChange = 0;
 
-        // Get average rating
         const [[ratingData]] = await db.promise().query(
             `SELECT
                 COALESCE(AVG(rating), 0) as avg_rating,
@@ -405,7 +412,6 @@ export const getCookDashboard = async (req, res) => {
             [cookId]
         );
 
-        // Get last week's average rating for comparison
         const [[lastWeekRating]] = await db.promise().query(
             `SELECT COALESCE(AVG(rating), 0) as avg_rating
              FROM reviews
@@ -450,18 +456,15 @@ export const getCookDashboard = async (req, res) => {
                 }
             }
         });
-
     } catch (error) {
         console.error("getCookDashboard error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error.",
-            error: error.message
+            message: "Server error."
         });
     }
 };
 
-// Update cook's complete profile (user data + cook profile data)
 export const updateCookCompleteProfile = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -479,7 +482,6 @@ export const updateCookCompleteProfile = async (req, res) => {
             specialties
         } = req.body;
 
-        // Update user table fields
         const userUpdates = [];
         const userValues = [];
 
@@ -488,7 +490,6 @@ export const updateCookCompleteProfile = async (req, res) => {
             userValues.push(full_name);
         }
         if (phone !== undefined) {
-            // Check if phone is already used by another user
             const [existingPhone] = await db.promise().query(
                 "SELECT id FROM users WHERE phone = ? AND id != ?",
                 [phone, userId]
@@ -531,7 +532,6 @@ export const updateCookCompleteProfile = async (req, res) => {
             );
         }
 
-        // Update cook_profiles table fields
         const cookUpdates = [];
         const cookValues = [];
 
@@ -575,7 +575,6 @@ export const updateCookCompleteProfile = async (req, res) => {
             });
         }
 
-        // Get updated profile data
         const [profiles] = await db.promise().query(
             `SELECT cp.*, u.full_name, u.email, u.phone, u.profile_image, u.address, u.latitude, u.longitude
              FROM cook_profiles cp
@@ -584,10 +583,9 @@ export const updateCookCompleteProfile = async (req, res) => {
             [userId]
         );
 
-        // Convert DECIMAL rating to real number
         const formattedProfile = {
             ...profiles[0],
-            rating: parseFloat(profiles[0].rating)
+            rating: parseFloat(profiles[0].rating) || 0
         };
 
         return res.status(200).json({
@@ -595,19 +593,15 @@ export const updateCookCompleteProfile = async (req, res) => {
             message: "Profile updated successfully",
             profile: formattedProfile
         });
-
     } catch (error) {
         console.error("updateCookCompleteProfile error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
 
-// PUT /api/cook/profile/holiday-mode
-// Toggle holiday mode for cook
 export const updateHolidayMode = async (req, res) => {
     try {
         const userId = req.user.id;
@@ -621,12 +615,10 @@ export const updateHolidayMode = async (req, res) => {
         }
 
         await db.promise().query(
-            'UPDATE cook_profiles SET is_holiday_mode = ? WHERE user_id = ?',
-            [is_holiday_mode, userId]
+            "UPDATE cook_profiles SET is_holiday_mode = ? WHERE user_id = ?",
+            [!!is_holiday_mode, userId]
         );
 
-        // Let any open customer map screens refresh live: a cook toggling
-        // holiday mode should appear/disappear without a manual reload.
         const io = req.app.get("io");
         if (io) {
             io.emit("cookAvailabilityChanged", {
@@ -637,37 +629,32 @@ export const updateHolidayMode = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Holiday mode ${is_holiday_mode ? 'enabled' : 'disabled'} successfully`,
-            is_holiday_mode
+            message: `Holiday mode ${is_holiday_mode ? "enabled" : "disabled"} successfully`,
+            is_holiday_mode: !!is_holiday_mode
         });
-
     } catch (error) {
         console.error("updateHolidayMode error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
 
-// PUT /api/cook/profile/operating-hours
-// Update cook's operating hours
 export const updateOperatingHours = async (req, res) => {
     try {
         const userId = req.user.id;
         const { operating_hours } = req.body;
 
-        if (!operating_hours) {
+        if (!operating_hours || typeof operating_hours !== "object" || Array.isArray(operating_hours)) {
             return res.status(400).json({
                 success: false,
-                message: "operating_hours is required"
+                message: "operating_hours object is required"
             });
         }
 
-        // Validate JSON structure (should have days of week)
-        const validDays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
-        const isValid = Object.keys(operating_hours).every(day => validDays.includes(day.toLowerCase()));
+        const validDays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+        const isValid = Object.keys(operating_hours).every((day) => validDays.includes(day.toLowerCase()));
 
         if (!isValid) {
             return res.status(400).json({
@@ -677,7 +664,7 @@ export const updateOperatingHours = async (req, res) => {
         }
 
         await db.promise().query(
-            'UPDATE cook_profiles SET operating_hours = ? WHERE user_id = ?',
+            "UPDATE cook_profiles SET operating_hours = ? WHERE user_id = ?",
             [JSON.stringify(operating_hours), userId]
         );
 
@@ -686,40 +673,72 @@ export const updateOperatingHours = async (req, res) => {
             message: "Operating hours updated successfully",
             operating_hours
         });
-
     } catch (error) {
         console.error("updateOperatingHours error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
 
 // PUT /api/cook/profile/bank-details
-// Update cook's bank details with payment QR codes (eSewa, Khalti, Bank)
 export const updateBankDetails = async (req, res) => {
     try {
         const userId = req.user.id;
         const { bank_details } = req.body;
 
-        if (!bank_details) {
+        if (!bank_details || typeof bank_details !== "object" || Array.isArray(bank_details)) {
             return res.status(400).json({
                 success: false,
-                message: "bank_details is required"
+                message: "bank_details object is required"
             });
         }
 
-        // No validation - allow partial updates (QR codes can be optional)
-        // bank_details can contain: esewa_qr_url, khalti_qr_url, bank_qr_url
+        const [cookRows] = await db.promise().query(
+            `SELECT cp.kitchen_name, u.full_name
+             FROM cook_profiles cp
+             JOIN users u ON u.id = cp.user_id
+             WHERE cp.user_id = ?`,
+            [userId]
+        );
+        if (cookRows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Cook profile not found"
+            });
+        }
+
+        const folderName = sanitizeFolderName(
+            cookRows[0].kitchen_name || cookRows[0].full_name || String(userId)
+        )
+            .replace(/_/g, " ")
+            .replace(/\b\w/g, (c) => c.toUpperCase());
+        const allowedPrefix = `cook/${folderName}/Bank Details`;
+
+        const allowedKeys = ["esewa_qr_url", "khalti_qr_url", "bank_qr_url"];
+        const sanitized = {};
+        for (const key of allowedKeys) {
+            if (bank_details[key] === undefined) continue;
+            const val = bank_details[key];
+            if (val === null || val === "") {
+                sanitized[key] = null;
+                continue;
+            }
+            if (typeof val !== "string" || !isOwnedCloudinaryAsset(val, [allowedPrefix])) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid ${key}. Upload QR images through /api/upload/bank-qr first.`
+                });
+            }
+            sanitized[key] = val;
+        }
 
         await db.promise().query(
-            'UPDATE cook_profiles SET bank_details = ? WHERE user_id = ?',
-            [JSON.stringify(bank_details), userId]
+            "UPDATE cook_profiles SET bank_details = ? WHERE user_id = ?",
+            [JSON.stringify(sanitized), userId]
         );
 
-        // Get updated profile
         const [profiles] = await db.promise().query(
             `SELECT cp.*, u.full_name, u.email, u.phone, u.profile_image, u.address
              FROM cook_profiles cp
@@ -728,16 +747,9 @@ export const updateBankDetails = async (req, res) => {
             [userId]
         );
 
-        if (profiles.length === 0) {
-            return res.status(404).json({
-                success: false,
-                message: "Cook profile not found"
-            });
-        }
-
         const formattedProfile = {
             ...profiles[0],
-            rating: parseFloat(profiles[0].rating)
+            rating: parseFloat(profiles[0].rating) || 0
         };
 
         return res.status(200).json({
@@ -745,26 +757,20 @@ export const updateBankDetails = async (req, res) => {
             message: "Bank details updated successfully",
             profile: formattedProfile
         });
-
     } catch (error) {
         console.error("updateBankDetails error:", error);
         return res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Server error"
         });
     }
 };
 
-// GET /api/cook/nearby?lat=&lng=&radius_km=
-// Customer-side discovery: approved, active, non-holiday cooks with saved
-// coordinates within radius_km of the given point, nearest first.
-const MAX_RADIUS_KM = 20;       // server-side cap — matches the map screen's largest radius tab
+const MAX_RADIUS_KM = 20;
 const DEFAULT_RADIUS_KM = 10;
 
 export const getNearbyCooks = async (req, res) => {
     try {
-        // Express query params arrive as STRINGS — explicit parseFloat + isNaN required.
         const lat = parseFloat(req.query.lat);
         const lng = parseFloat(req.query.lng);
         let radiusKm = req.query.radius_km !== undefined
@@ -782,11 +788,8 @@ export const getNearbyCooks = async (req, res) => {
         }
         radiusKm = Math.min(radiusKm, MAX_RADIUS_KM);
 
-        // Haversine (km). LEAST(1, ...) guards ACOS() domain errors from floating-point
-        // rounding when a cook sits exactly at the customer's coordinates.
-        // u.id AS id after cp.* — same aliasing rule as getAllCooks (cooks are keyed by users.id).
         const baseQuery =
-            `SELECT cp.*, u.full_name, u.profile_image, u.address, u.id AS id,
+            `SELECT ${PUBLIC_COOK_COLUMNS}, u.full_name, u.profile_image, u.address, u.id AS id,
                     u.latitude, u.longitude,
                     (SELECT COUNT(*) FROM meals m WHERE m.cook_id = u.id AND m.is_available = TRUE) AS dish_count,
                     (SELECT COUNT(*) FROM reviews r WHERE r.cook_id = u.id) AS review_count,
@@ -811,8 +814,6 @@ export const getNearbyCooks = async (req, res) => {
             [lat, lng, lat, radiusKm]
         );
 
-        // Nobody inside the radius: fall back to the nearest cooks regardless
-        // of distance, so the map is never empty while cooks exist at all.
         if (cooks.length === 0) {
             [cooks] = await db.promise().query(
                 `${baseQuery}
@@ -822,10 +823,9 @@ export const getNearbyCooks = async (req, res) => {
             );
         }
 
-        // mysql2 returns DECIMAL columns as strings — coerce to numbers for Gson.
-        const formattedCooks = cooks.map(cook => ({
+        const formattedCooks = cooks.map((cook) => ({
             ...cook,
-            rating: parseFloat(cook.rating),
+            rating: parseFloat(cook.rating) || 0,
             latitude: parseFloat(cook.latitude),
             longitude: parseFloat(cook.longitude),
             distance_km: Math.round(cook.distance_km * 100) / 100
@@ -834,6 +834,6 @@ export const getNearbyCooks = async (req, res) => {
         return res.status(200).json({ success: true, cooks: formattedCooks });
     } catch (error) {
         console.error("getNearbyCooks error:", error);
-        return res.status(500).json({ success: false, message: "Server error.", error: error.message });
+        return res.status(500).json({ success: false, message: "Server error." });
     }
 };

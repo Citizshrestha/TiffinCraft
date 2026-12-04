@@ -20,9 +20,76 @@ function perUserLimiter({ windowMs, limit, message }) {
         legacyHeaders: false,
         keyGenerator: (req) =>
             req.user?.id ? `u:${req.user.id}` : `ip:${ipKeyGenerator(req.ip)}`,
-        handler: (req, res) => res.status(429).json({ success: false, message })
+        handler: (_req, res) => res.status(429).json({ success: false, message })
     });
 }
+
+/**
+ * Public unauthenticated auth limiter keyed on IP + normalized email (when
+ * supplied), capping credential stuffing, OTP brute-force, and email bombing.
+ */
+function publicAuthLimiter({ windowMs, limit, message, includeEmail = true }) {
+    return rateLimit({
+        windowMs,
+        limit,
+        standardHeaders: "draft-7",
+        legacyHeaders: false,
+        keyGenerator: (req) => {
+            const ip = ipKeyGenerator(req.ip);
+            if (!includeEmail) return `ip:${ip}`;
+            const email =
+                typeof req.body?.email === "string"
+                    ? req.body.email.trim().toLowerCase().slice(0, 120)
+                    : "";
+            return email ? `ip:${ip}:e:${email}` : `ip:${ip}`;
+        },
+        handler: (_req, res) => res.status(429).json({ success: false, message })
+    });
+}
+
+export const authLoginLimiter = publicAuthLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    message: "Too many login attempts. Please wait 15 minutes before trying again."
+});
+
+export const authRegisterLimiter = publicAuthLimiter({
+    windowMs: 60 * 60 * 1000,
+    limit: 10,
+    includeEmail: false,
+    message: "Too many registration attempts from this network. Please try again later."
+});
+
+export const authOtpVerifyLimiter = publicAuthLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: 8,
+    message: "Too many verification attempts. Please wait before trying again."
+});
+
+export const authOtpResendLimiter = publicAuthLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: 4,
+    message: "Too many code requests. Please wait a few minutes before requesting another code."
+});
+
+export const authPasswordResetLimiter = publicAuthLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: 5,
+    message: "Too many password reset attempts. Please wait 15 minutes before trying again."
+});
+
+export const authGoogleLimiter = publicAuthLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: 15,
+    includeEmail: false,
+    message: "Too many sign-in attempts. Please wait a few minutes before trying again."
+});
+
+export const referralApplyLimiter = perUserLimiter({
+    windowMs: 60 * 60 * 1000,
+    limit: 8,
+    message: "Too many referral code attempts. Please try again later."
+});
 
 /**
  * Subscription checkout. Each call mints a transaction_uuid and a signed eSewa

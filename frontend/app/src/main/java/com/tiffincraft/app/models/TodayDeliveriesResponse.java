@@ -195,11 +195,13 @@ public class TodayDeliveriesResponse {
         public String getReason() { return reason; }
         public boolean isCreditDeducted() { return creditDeducted; }
         public Integer getOrderId() { return orderId; }
+        @SerializedName("meal_summary") private String mealSummary;
+        public String getMealSummary() { return mealSummary; }
         public CustomMeal getCustomMeal() { return customMeal; }
 
         public boolean isScheduled() { return "scheduled".equals(status); }
         public boolean isCustomerSkipped() { return "customer_skipped".equals(status); }
-        public boolean isCookUnavailable() { return "cook_unavailable".equals(status); }
+        public boolean isCookUnavailable() { return "cook_unavailable".equals(status) || "cook_delivery_unavailable".equals(status); }
         public boolean isDelivered() { return "delivered".equals(status); }
         public boolean isMissed() { return "missed".equals(status); }
 

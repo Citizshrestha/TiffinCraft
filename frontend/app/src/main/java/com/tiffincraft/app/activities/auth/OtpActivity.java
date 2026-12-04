@@ -272,7 +272,7 @@ public class OtpActivity extends AppCompatActivity {
             .addOnCompleteListener(task -> {
                 if (task.isSuccessful() && task.getResult() != null) {
                     String token = task.getResult();
-                    Log.d("OtpActivity", "🔥 FCM token fetched: " + token);
+                    Log.d("OtpActivity", "FCM token fetched");
                     com.tiffincraft.app.utils.SocketManager socketManager =
                         com.tiffincraft.app.utils.SocketManager.getInstance(this);
                     socketManager.setFcmToken(token);

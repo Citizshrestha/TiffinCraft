@@ -19,6 +19,16 @@ import {
 
 const PER_PAGE = 10;
 
+function safeHttpsUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 const STAT_TABS: { id: string; label: string }[] = [
   { id: "all", label: "All" },
   { id: "pending", label: "Pending" },
@@ -272,8 +282,13 @@ export function CommissionSettlementsPage() {
   const submittedCount = rows.filter(r => r.status === "submitted").length;
 
   const openLightbox = (url: string) => {
+    const safe = safeHttpsUrl(url);
+    if (!safe) {
+      showToast("Invalid or unsafe image URL.", "error");
+      return;
+    }
     setZoom(1);
-    setLightbox(url);
+    setLightbox(safe);
   };
 
   return (
@@ -345,11 +360,13 @@ export function CommissionSettlementsPage() {
           Shown to cooks when they pay their monthly commission. Upload the QR from your personal/business eSewa, Khalti, or bank app.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          {QR_TYPES.map(({ key, type, label }) => (
+          {QR_TYPES.map(({ key, type, label }) => {
+            const qrUrl = safeHttpsUrl(bankDetails[key] as string | undefined);
+            return (
             <div key={type} className="flex flex-col items-center gap-3 p-4 rounded-[10px]" style={{ border: "1px solid #e5e8ed" }}>
               <p style={{ fontFamily: "Inter", fontWeight: 600, fontSize: 13, color: "#1c1f29" }}>{label}</p>
-              {bankDetails[key] ? (
-                <img src={bankDetails[key] as string} alt={`${label} QR`} style={{ width: 120, height: 120, objectFit: "contain", borderRadius: 8, border: "1px solid #f2f5f7" }} />
+              {qrUrl ? (
+                <img src={qrUrl} alt={`${label} QR`} style={{ width: 120, height: 120, objectFit: "contain", borderRadius: 8, border: "1px solid #f2f5f7" }} />
               ) : (
                 <div style={{ width: 120, height: 120, borderRadius: 8, background: "#f7f8fa", display: "flex", alignItems: "center", justifyContent: "center" }}>
                   <span style={{ fontFamily: "Inter", fontSize: 11, color: "#9499a6" }}>No QR yet</span>
@@ -365,10 +382,11 @@ export function CommissionSettlementsPage() {
                 disabled={uploadingQr === type}
                 style={{ background: "#f2f5f7", border: "none", fontFamily: "Inter", fontWeight: 600, color: "#1c1f29", fontSize: 12, padding: "8px 14px", borderRadius: 8, cursor: uploadingQr === type ? "not-allowed" : "pointer", opacity: uploadingQr === type ? 0.7 : 1 }}
               >
-                {uploadingQr === type ? "Uploading…" : bankDetails[key] ? "Replace" : "Upload"}
+                {uploadingQr === type ? "Uploading…" : qrUrl ? "Replace" : "Upload"}
               </button>
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -503,12 +521,12 @@ export function CommissionSettlementsPage() {
               : "Not set (generated before due dates were tracked)"
           } />
           <DetailRow label="Payment Screenshot" value={
-            viewing.screenshotUrl
+            safeHttpsUrl(viewing.screenshotUrl)
               ? <button onClick={() => openLightbox(viewing.screenshotUrl!)}
                   style={{ background: "none", border: "none", padding: 0, color: "#7887fa", fontFamily: "Inter", fontSize: 13, fontWeight: 600, cursor: "zoom-in" }}>
                   View screenshot 🔍
                 </button>
-              : "Not submitted yet"
+              : viewing.screenshotUrl ? "Invalid URL" : "Not submitted yet"
           } />
           <DetailRow label="Admin Notes" value={viewing.adminNotes || "—"} />
           <DetailRow label="Verified By" value={viewing.verifiedBy || "—"} />
@@ -523,19 +541,22 @@ export function CommissionSettlementsPage() {
             {" "}<strong style={{ color: "#1c1f29" }}>₹{processing.amountRemaining.toFixed(2)}</strong> is outstanding
             {processing.amountPaid > 0 ? ` of ₹${processing.amountDue.toFixed(2)} billed (₹${processing.amountPaid.toFixed(2)} already received).` : "."}
           </p>
-          {processing.screenshotUrl && (
+          {(() => {
+            const safeProcessingUrl = safeHttpsUrl(processing.screenshotUrl);
+            return safeProcessingUrl ? (
             <div style={{ marginBottom: 16 }}>
               <img
-                src={processing.screenshotUrl}
+                src={safeProcessingUrl}
                 alt="Payment proof"
-                onClick={() => openLightbox(processing.screenshotUrl!)}
+                onClick={() => openLightbox(safeProcessingUrl)}
                 style={{ width: "100%", maxHeight: 260, objectFit: "contain", borderRadius: 8, border: "1px solid #e5e8ed", cursor: "zoom-in" }}
               />
               <p style={{ fontFamily: "Inter", fontSize: 11, color: "#9499a6", marginTop: 6 }}>
                 Click the proof to zoom in and check the amount and date.
               </p>
             </div>
-          )}
+            ) : null;
+          })()}
           <div style={{ marginBottom: 16 }}>
             <p style={{ fontFamily: "Inter", fontWeight: 500, fontSize: 13, color: "#1c1f29", marginBottom: 6 }}>Decision</p>
             <select
@@ -656,7 +677,9 @@ export function CommissionSettlementsPage() {
       {/* Proof lightbox. Rendered outside the modals on purpose so it sits above
           the verify dialog — the admin zooms the proof without losing the form
           they had already half-filled. */}
-      {lightbox && (
+      {(() => {
+        const safeLightboxUrl = safeHttpsUrl(lightbox);
+        return safeLightboxUrl ? (
         <div
           onClick={() => setLightbox(null)}
           style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(12,14,20,0.88)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24, overflow: "auto" }}
@@ -670,13 +693,13 @@ export function CommissionSettlementsPage() {
                 {label}
               </button>
             ))}
-            <a href={lightbox} target="_blank" rel="noreferrer"
+            <a href={safeLightboxUrl} target="_blank" rel="noopener noreferrer"
               style={{ background: "rgba(255,255,255,0.14)", color: "#fff", borderRadius: 8, padding: "8px 16px", fontFamily: "Inter", fontSize: 13, fontWeight: 600, textDecoration: "none" }}>
               Open original ↗
             </a>
           </div>
           <img
-            src={lightbox}
+            src={safeLightboxUrl}
             alt="Payment proof"
             onClick={e => { e.stopPropagation(); setZoom(z => (z >= 3 ? 1 : +(z + 1).toFixed(1))); }}
             style={{ maxWidth: "90vw", maxHeight: "78vh", objectFit: "contain", borderRadius: 10, background: "#fff", transform: `scale(${zoom})`, transformOrigin: "center", transition: "transform 120ms ease-out", cursor: zoom >= 3 ? "zoom-out" : "zoom-in" }}
@@ -685,7 +708,8 @@ export function CommissionSettlementsPage() {
             {zoom.toFixed(1)}× — click the image to zoom, click the backdrop to close.
           </p>
         </div>
-      )}
+        ) : null;
+      })()}
     </div>
   );
 }

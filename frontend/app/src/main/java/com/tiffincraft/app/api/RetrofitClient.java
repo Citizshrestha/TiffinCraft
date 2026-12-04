@@ -17,12 +17,11 @@ import retrofit2.converter.gson.GsonConverterFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 public class RetrofitClient {
-
 
     public static String BASE_URL;
     public static String SERVER_URL;
@@ -43,7 +42,7 @@ public class RetrofitClient {
         loggingInterceptor.redactHeader("Authorization");
         loggingInterceptor.redactHeader("Cookie");
         loggingInterceptor.redactHeader("Set-Cookie");
-        boolean isDebugBuild = (this.context.getApplicationInfo().flags
+        final boolean isDebugBuild = (this.context.getApplicationInfo().flags
                 & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         loggingInterceptor.setLevel(isDebugBuild
                 ? HttpLoggingInterceptor.Level.BASIC
@@ -72,36 +71,61 @@ public class RetrofitClient {
         Interceptor failoverInterceptor = new FailoverInterceptor(this.context);
 
         CookieJar cookieJar = new CookieJar() {
-            private final HashMap<String, List<Cookie>> cookieStore = new HashMap<>();
+            private final ConcurrentHashMap<String, List<Cookie>> cookieStore = new ConcurrentHashMap<>();
 
             @Override
             public void saveFromResponse(HttpUrl url, List<Cookie> cookies) {
-                cookieStore.put(url.host(), cookies);
-
-                // Save token from cookie to SessionManager prefs for consistency
+                long now = System.currentTimeMillis();
+                List<Cookie> validCookies = new ArrayList<>();
                 for (Cookie cookie : cookies) {
-                    if ("auth_token".equals(cookie.name())) {
+                    if (cookie.expiresAt() <= now) {
+                        continue;
+                    }
+                    if (cookie.secure() && !url.isHttps()) {
+                        continue;
+                    }
+                    validCookies.add(cookie);
+
+                    // Save auth_token cookie into SecureTokenStore only over HTTPS (or debug builds)
+                    if ("auth_token".equals(cookie.name())
+                            && (url.isHttps() || isDebugBuild)
+                            && cookie.value() != null
+                            && !cookie.value().isEmpty()) {
                         SecureTokenStore.saveToken(context, cookie.value());
                     }
                 }
+                cookieStore.put(url.host(), validCookies);
             }
 
             @Override
             public List<Cookie> loadForRequest(HttpUrl url) {
-                List<Cookie> cookies = cookieStore.get(url.host());
-                return cookies != null ? cookies : new ArrayList<>();
+                List<Cookie> stored = cookieStore.get(url.host());
+                if (stored == null || stored.isEmpty()) {
+                    return new ArrayList<>();
+                }
+                long now = System.currentTimeMillis();
+                List<Cookie> active = new ArrayList<>();
+                for (Cookie cookie : stored) {
+                    if (cookie.expiresAt() <= now) {
+                        continue;
+                    }
+                    if (cookie.secure() && !url.isHttps()) {
+                        continue;
+                    }
+                    active.add(cookie);
+                }
+                return active;
             }
         };
 
         OkHttpClient okHttpClient = new OkHttpClient.Builder()
-
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .writeTimeout(60, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .cookieJar(cookieJar)
                 .addInterceptor(authInterceptor)
-                .addInterceptor(authErrorInterceptor)  // Add auth error handling
+                .addInterceptor(authErrorInterceptor)
                 .addInterceptor(failoverInterceptor)
                 .addInterceptor(loggingInterceptor)
                 .build();

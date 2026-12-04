@@ -70,7 +70,7 @@ export const initiateEpayPayment = async (req, res) => {
         });
     } catch (error) {
         console.error("initiateEpayPayment error:", error);
-        return res.status(500).json({ success: false, message: "Server error.", error: error.message });
+        return res.status(500).json({ success: false, message: "Server error." });
     }
 };
 
@@ -171,23 +171,45 @@ export const handleEpayReturn = async (req, res) => {
             }
 
             if (decoded && decoded.signature && decoded.signed_field_names) {
-                const validSignature = verifyEsewaSignature(decoded, decoded.signed_field_names, decoded.signature, getEpaySecretKey());
+                const requiredSignedFields = ["status", "total_amount", "transaction_uuid", "product_code"];
+                const validSignature = verifyEsewaSignature(
+                    decoded,
+                    decoded.signed_field_names,
+                    decoded.signature,
+                    getEpaySecretKey(),
+                    requiredSignedFields
+                );
                 if (!validSignature) {
                     console.warn("⚠️  eSewa ePay callback signature verification FAILED:", decoded);
                 } else if (decoded.transaction_uuid !== transactionUuid) {
                     console.warn(`⚠️  eSewa ePay callback transaction_uuid mismatch: expected ${transactionUuid}, got ${decoded.transaction_uuid}`);
                 } else {
                     const mappedStatus = mapEpayStatus(decoded.status);
-                    if (mappedStatus === "SUCCESS" && Math.abs(Number(payment.amount) - Number(decoded.total_amount)) > 0.01) {
+                    const expectedAmount = Number(payment.amount);
+                    const callbackAmount = Number(String(decoded.total_amount ?? "").replace(/,/g, "").trim());
+                    if (
+                        mappedStatus === "SUCCESS" &&
+                        (!Number.isFinite(expectedAmount) ||
+                            !Number.isFinite(callbackAmount) ||
+                            Math.abs(expectedAmount - callbackAmount) > 0.01)
+                    ) {
                         console.error(`❌ eSewa ePay amount mismatch for payment ${payment.id}: expected=${payment.amount} got=${decoded.total_amount}`);
                     } else {
-                        // Independently re-confirm via the status API rather than
-                        // trusting this redirect alone, same as the Intent flow.
+                        // Independently re-confirm via eSewa's status API rather than
+                        // trusting browser redirect params alone. If eSewa is unreachable,
+                        // leave the row PENDING so PaymentResultActivity's status poll resolves it.
                         const statusResult = await checkEpayStatus({ transactionUuid, totalAmount: payment.amount });
-                        const confirmedStatus = statusResult.ok && statusResult.data?.status
-                            ? mapEpayStatus(statusResult.data.status)
-                            : mappedStatus; // status API unreachable — fall back to the (already signature-verified) redirect data
-                        await applyConfirmedPaymentStatus(payment, confirmedStatus, statusResult.data?.ref_id || decoded.transaction_code, decoded);
+                        if (statusResult.ok && statusResult.data?.status) {
+                            const confirmedStatus = mapEpayStatus(statusResult.data.status);
+                            await applyConfirmedPaymentStatus(
+                                payment,
+                                confirmedStatus,
+                                statusResult.data?.ref_id || decoded.transaction_code,
+                                statusResult.data
+                            );
+                        } else {
+                            console.warn(`⚠️  eSewa ePay status re-check unavailable for ${transactionUuid}; deferring confirmation to status poll.`);
+                        }
                     }
                 }
             }
